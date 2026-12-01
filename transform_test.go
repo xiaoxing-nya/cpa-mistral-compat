@@ -1459,10 +1459,11 @@ func TestAudit_BudgetLevels_NestedExtraBodyArrays_AndFloatBudgets(t *testing.T) 
 		}
 	}
 
-	// 2. Nested extra_body arrays & objects with ${sessionId}
-	cfg := DefaultConfig()
-	cfg.EmulateVibeClient = false
-	cfg.ExtraBody = map[string]any{
+	// 2. Nested extra_body arrays & objects with ${sessionId}:
+	//    - Under Vibe emulation, scalar extra_body.metadata values (int64/float64) are coerced to strings.
+	//    - Without Vibe emulation, generic Mistral map<any> metadata preserves native JSON types.
+	cfgVibe := DefaultConfig()
+	cfgVibe.ExtraBody = map[string]any{
 		"stop": []any{"END_${sessionId}", "STOP"},
 		"metadata": map[string]any{
 			"call_source": "vibe_code",
@@ -1470,13 +1471,173 @@ func TestAudit_BudgetLevels_NestedExtraBodyArrays_AndFloatBudgets(t *testing.T) 
 			"ratio":       1.5,
 		},
 	}
-	out, chg := TransformMistralChatRequestWithContext(
+	outVibe, chgVibe := TransformMistralChatRequestWithContext(
 		[]byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
 		"mistral-large-4",
-		cfg,
+		cfgVibe,
 		RequestContext{SessionID: "s123"},
 	)
-	if !chg || !bytes.Contains(out, []byte(`"END_s123"`)) || !bytes.Contains(out, []byte(`"attempt":"3"`)) || !bytes.Contains(out, []byte(`"ratio":"1.5"`)) {
-		t.Fatalf("unexpected nested extra_body expansion: %s", out)
+	wantS123 := NormalizeToVibeUUID("s123")
+	if !chgVibe || !bytes.Contains(outVibe, []byte(`"END_`+wantS123+`"`)) || !bytes.Contains(outVibe, []byte(`"attempt":"3"`)) || !bytes.Contains(outVibe, []byte(`"ratio":"1.5"`)) {
+		t.Fatalf("unexpected Vibe nested extra_body expansion: %s", outVibe)
+	}
+
+	cfgRaw := DefaultConfig()
+	cfgRaw.EmulateVibeClient = false
+	cfgRaw.ExtraBody = map[string]any{
+		"stop": []any{"END_${sessionId}", "STOP"},
+		"metadata": map[string]any{
+			"call_source": "vibe_code",
+			"attempt":     int64(3),
+			"ratio":       1.5,
+		},
+	}
+	outRaw, chgRaw := TransformMistralChatRequestWithContext(
+		[]byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
+		"mistral-large-4",
+		cfgRaw,
+		RequestContext{SessionID: "s123"},
+	)
+	if !chgRaw || !bytes.Contains(outRaw, []byte(`"END_s123"`)) || !bytes.Contains(outRaw, []byte(`"attempt":3`)) || !bytes.Contains(outRaw, []byte(`"ratio":1.5`)) {
+		t.Fatalf("unexpected non-Vibe nested extra_body expansion: %s", outRaw)
+	}
+}
+
+func TestAudit2_SchemaFidelityServiceTierExtraBodyAndMetadata(t *testing.T) {
+	// 1. Schema normalization must NOT mutate literal data inside enum/const/default and must preserve 64-bit integer precision.
+	schemaBody := []byte(`{
+		"model": "mistral-large-4",
+		"messages": [{"role": "user", "content": "hi"}],
+		"tools": [{
+			"type": "function",
+			"function": {
+				"name": "pick",
+				"parameters": {
+					"type": "OBJECT",
+					"$defs": {"type": {"type": "STRING"}},
+					"properties": {
+						"x": {"type": "OBJECT", "enum": [{"type": "STRING", "nullable": true}], "const": {"type": "INTEGER", "nullable": true}},
+						"ref_v": {"$ref": "#/$defs/type"},
+						"mixed": {"type": "String", "nullable": true}
+					}
+				}
+			}
+		}],
+		"response_format": {
+			"type": "json_schema",
+			"json_schema": {
+				"name": "big_id",
+				"schema": {
+					"type": "OBJECT",
+					"properties": {
+						"id": {"type": "INTEGER", "const": 9007199254740993}
+					}
+				}
+			}
+		}
+	}`)
+	outSchema, chgSchema := TransformMistralChatRequest(schemaBody, "mistral-large-4", DefaultConfig())
+	if !chgSchema {
+		t.Fatal("expected schema normalization change")
+	}
+	var parsedSchema map[string]json.RawMessage
+	_ = json.Unmarshal(outSchema, &parsedSchema)
+	toolsStr := string(parsedSchema["tools"])
+	if !strings.Contains(toolsStr, `"enum":[{"nullable":true,"type":"STRING"}]`) && !strings.Contains(toolsStr, `"enum":[{"type":"STRING","nullable":true}]`) {
+		t.Fatalf("enum literal object was mutated: %s", toolsStr)
+	}
+	if !strings.Contains(toolsStr, `"const":{"nullable":true,"type":"INTEGER"}`) && !strings.Contains(toolsStr, `"const":{"type":"INTEGER","nullable":true}`) {
+		t.Fatalf("const literal object was mutated: %s", toolsStr)
+	}
+	if !strings.Contains(toolsStr, `"$defs":{"type":{"type":"string"}}`) {
+		t.Fatalf("$defs.type schema was not normalized: %s", toolsStr)
+	}
+	if !strings.Contains(toolsStr, `"mixed":{"type":["string","null"]}`) {
+		t.Fatalf("mixed-case schema type was not normalized: %s", toolsStr)
+	}
+	if !strings.Contains(string(parsedSchema["response_format"]), `9007199254740993`) {
+		t.Fatalf("64-bit integer const lost precision: %s", parsedSchema["response_format"])
+	}
+
+	// 2. All 4 documented Mistral service_tier values preserved; invalid values still dropped.
+	for _, tier := range []string{"auto", "standard_only", "priority", "fast"} {
+		body := []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}],"service_tier":"` + tier + `"}`)
+		out, _ := TransformMistralChatRequest(body, "mistral-large-4", DefaultConfig())
+		if !bytes.Contains(out, []byte(`"service_tier":"`+tier+`"`)) {
+			t.Fatalf("documented service_tier %q was dropped: %s", tier, out)
+		}
+	}
+
+	// 3. extra_body cannot reintroduce forbidden fields, unsupported reasoning_effort, or max_tokens/max_completion_tokens conflict.
+	cfgBadExtra := DefaultConfig()
+	cfgBadExtra.ExtraBody = map[string]any{
+		"store":                 true,
+		"reasoning_effort":      "medium",
+		"max_completion_tokens": 256,
+	}
+	outConflict, _ := TransformMistralChatRequest(
+		[]byte(`{"model":"zai-glm-5-3","max_tokens":128,"store":true,"reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]}`),
+		"zai-glm-5-3",
+		cfgBadExtra,
+	)
+	if bytes.Contains(outConflict, []byte(`"store"`)) || bytes.Contains(outConflict, []byte(`"reasoning_effort"`)) || bytes.Contains(outConflict, []byte(`"max_completion_tokens"`)) {
+		t.Fatalf("extra_body reintroduced forbidden/conflicting fields: %s", outConflict)
+	}
+
+	// 4. Orphaned tool_choice dropped when tools is null or omitted; missing-type 2-key tool definition cleaned.
+	outNullTools, _ := TransformMistralChatRequest(
+		[]byte(`{"model":"mistral-large-4","tools":null,"tool_choice":"required","messages":[{"role":"user","content":"hi"}]}`),
+		"mistral-large-4",
+		DefaultConfig(),
+	)
+	if bytes.Contains(outNullTools, []byte(`"tool_choice"`)) {
+		t.Fatalf("orphaned tool_choice survived tools:null: %s", outNullTools)
+	}
+	outToolNoType, _ := TransformMistralChatRequest(
+		[]byte(`{"model":"mistral-large-4","tools":[{"function":{"name":"pick","parameters":{"type":"object"}},"obsolete":true}],"messages":[{"role":"user","content":"hi"}]}`),
+		"mistral-large-4",
+		DefaultConfig(),
+	)
+	if bytes.Contains(outToolNoType, []byte(`"obsolete"`)) || !bytes.Contains(outToolNoType, []byte(`"type":"function"`)) {
+		t.Fatalf("missing-type 2-key tool was not sanitized: %s", outToolNoType)
+	}
+
+	// 5. Generic metadata (EmulateVibeClient=false) preserves typed values while pruning empty/null even when extra_body={}.
+	cfgNoVibe := DefaultConfig()
+	cfgNoVibe.EmulateVibeClient = false
+	cfgNoVibe.ExtraBody = map[string]any{}
+	outMetaClean, chgMetaClean := TransformMistralChatRequest(
+		[]byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}],"metadata":{"count":42,"flags":[true],"nested":{"ok":false},"empty":"","nil":null}}`),
+		"mistral-large-4",
+		cfgNoVibe,
+	)
+	if !chgMetaClean {
+		t.Fatal("expected empty/null metadata pruned when emulate_vibe_client=false and extra_body={}")
+	}
+	var mClean struct {
+		Metadata map[string]json.RawMessage `json:"metadata"`
+	}
+	_ = json.Unmarshal(outMetaClean, &mClean)
+	if _, hasEmpty := mClean.Metadata["empty"]; hasEmpty {
+		t.Fatalf("empty metadata survived: %s", outMetaClean)
+	}
+	if _, hasNil := mClean.Metadata["nil"]; hasNil {
+		t.Fatalf("null metadata survived: %s", outMetaClean)
+	}
+	if string(mClean.Metadata["count"]) != "42" || string(mClean.Metadata["flags"]) != "[true]" || string(mClean.Metadata["nested"]) != `{"ok":false}` {
+		t.Fatalf("typed metadata lost under non-Vibe mode: %s", outMetaClean)
+	}
+
+	// 6. Unicode whitespace-only assistant messages dropped consistently across fast and slow paths.
+	for _, ws := range []string{`\u00a0`, `\u000b`, `\u000c`, `　`} {
+		body := []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"` + ws + `"},{"role":"user","content":"next"}]}`)
+		out, _ := TransformMistralChatRequest(body, "mistral-large-4", cfgNoVibe)
+		var root struct {
+			Messages []json.RawMessage `json:"messages"`
+		}
+		_ = json.Unmarshal(out, &root)
+		if len(root.Messages) != 2 {
+			t.Fatalf("whitespace-only assistant (%s) was not dropped: %s", ws, out)
+		}
 	}
 }

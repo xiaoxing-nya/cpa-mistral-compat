@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,15 +13,21 @@ import (
 
 func resetPluginStateForTest() {
 	defCfg := DefaultConfig()
+	configGen.Add(1)
 	activeCfg.Store(&defCfg)
 
 	discoveredMu.Lock()
 	mistralCredIDs = map[string]bool{}
 	knownCredIDs = map[string]bool{}
+	unknownCredCache = map[string]time.Time{}
 	mistralResponseModels = map[string]bool{}
 	nonMistralResponseModels = map[string]bool{}
-	crossProtoMistralTargets = map[string]crossProtoTargetInfo{}
+	observedMistralRespModels = map[string]bool{}
+	observedNonMistralRespModels = map[string]bool{}
+	crossProtoMistralTargets = map[string][]crossProtoTargetInfo{}
+	crossProtoBaseCount = map[string]int{}
 	lastDiscovery = time.Now()
+	discoveryBackoffUntil = time.Time{}
 	discoveredMu.Unlock()
 }
 
@@ -130,7 +138,7 @@ func TestRequestInterceptAfter_CredentialIsolationAndAliasNormalization(t *testi
 
 	// 4. Cross-protocol (claude -> openai): intercept_after strips bad thinking & marks target,
 	// then request.normalize finishes Wire-Format normalization ONLY for that cross-protocol Mistral target.
-	claudeBody := []byte(`{"model":"custom-alias","thinking":{"type":"enabled","budget_tokens":8192},"messages":[{"role":"user","content":"hi"}]}`)
+	claudeBody := []byte(`{"model":"custom-alias","system":"sys","thinking":{"type":"enabled","budget_tokens":8192},"messages":[{"role":"user","content":"hi"}]}`)
 	claudeAfterEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
 		"SourceFormat":   "claude",
 		"ToFormat":       "openai",
@@ -1263,4 +1271,344 @@ func TestHandleMethod_LifecycleFallbackAndEdgeBranches(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestAudit2_CrossProtoIsolationAliasAndGeminiFingerprint(t *testing.T) {
+	resetPluginStateForTest()
+	t.Cleanup(resetPluginStateForTest)
+	discoveredMu.Lock()
+	mistralCredIDs["m"] = true
+	knownCredIDs["m"] = true
+	knownCredIDs["n"] = true
+	discoveredMu.Unlock()
+
+	const aSID = "11111111-1111-4111-8111-111111111111"
+	const bSID = "22222222-2222-4222-8222-222222222222"
+
+	// 1. Cross-provider interleave: non-Mistral N must not fall back to Mistral M's model key.
+	bodyN := []byte(`{"messages":[{"role":"user","content":"non-mistral user"}]}`)
+	bodyM := []byte(`{"messages":[{"role":"user","content":"mistral user"}]}`)
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "shared", "RequestedModel": "shared",
+		"Headers": map[string][]string{"Session-Id": {bSID}}, "Body": bodyN,
+		"Metadata": map[string]any{"selected_auth_id": "n"},
+	})
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "shared", "RequestedModel": "shared",
+		"Headers": map[string][]string{"Session-Id": {aSID}}, "Body": bodyM,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	normNEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude", "ToFormat": "openai", "Model": "shared", "Body": bodyN,
+	})
+	var normN payloadResp
+	_ = json.Unmarshal(normNEnv.Result, &normN)
+	if len(normN.Body) != 0 {
+		t.Fatalf("non-Mistral request was modified via fallback: %s", normN.Body)
+	}
+
+	// 2. Multi-turn sessions sharing the exact same opening stay isolated via last-user fingerprint.
+	multiA := []byte(`{"messages":[{"role":"user","content":"same opening"},{"role":"assistant","content":"A history"},{"role":"user","content":"A followup"}]}`)
+	singleB := []byte(`{"messages":[{"role":"user","content":"same opening"}]}`)
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "shared", "RequestedModel": "shared",
+		"Headers": map[string][]string{"Session-Id": {aSID}}, "Body": multiA,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "shared", "RequestedModel": "shared",
+		"Headers": map[string][]string{"Session-Id": {bSID}}, "Body": singleB,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	normMultiAEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude", "ToFormat": "openai", "Model": "shared", "Body": multiA,
+	})
+	var normMultiA payloadResp
+	_ = json.Unmarshal(normMultiAEnv.Result, &normMultiA)
+	var outMultiA map[string]any
+	_ = json.Unmarshal(normMultiA.Body, &outMultiA)
+	if outMultiA["prompt_cache_key"] != aSID {
+		t.Fatalf("multi-turn session A mixed with B: got %v, want %s", outMultiA["prompt_cache_key"], aSID)
+	}
+
+	// 3. Identical single-turn conversation with distinct explicit sessions uses per-key FIFO queue.
+	identBody := []byte(`{"system":"same CLI system prompt","messages":[{"role":"user","content":"hello identical"}]}`)
+	identOpenAI := []byte(`{"messages":[{"role":"system","content":"same CLI system prompt"},{"role":"user","content":"hello identical"}]}`)
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "RequestedModel": "mistral-large-4",
+		"Headers": map[string][]string{"Session-Id": {aSID}}, "Body": identBody,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "RequestedModel": "mistral-large-4",
+		"Headers": map[string][]string{"Session-Id": {bSID}}, "Body": identBody,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	for _, wantSID := range []string{aSID, bSID} {
+		env := callPluginMethodForTest(t, "request.normalize", map[string]any{
+			"FromFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "Body": identOpenAI,
+		})
+		var pr payloadResp
+		_ = json.Unmarshal(env.Result, &pr)
+		var out map[string]any
+		_ = json.Unmarshal(pr.Body, &out)
+		if out["prompt_cache_key"] != wantSID {
+			t.Fatalf("identical prompt FIFO mismatch: got %v, want %s", out["prompt_cache_key"], wantSID)
+		}
+	}
+
+	// 4. Non-Mistral intercept with identical prompt must NOT erase an active Mistral mark.
+	sharedPrompt := []byte(`{"messages":[{"role":"user","content":"shared prompt"}]}`)
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "shared", "RequestedModel": "shared",
+		"Headers": map[string][]string{"Session-Id": {aSID}}, "Body": sharedPrompt,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "shared", "RequestedModel": "shared",
+		"Headers": map[string][]string{"Session-Id": {bSID}}, "Body": sharedPrompt,
+		"Metadata": map[string]any{"selected_auth_id": "n"},
+	})
+	normSharedEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude", "ToFormat": "openai", "Model": "shared", "Body": sharedPrompt,
+	})
+	var normShared payloadResp
+	_ = json.Unmarshal(normSharedEnv.Result, &normShared)
+	if len(normShared.Body) == 0 {
+		t.Fatal("Mistral mark was cleared by unrelated non-Mistral intercept")
+	}
+
+	// 5. Host requested-model alias (Model=zai-glm-5-3, RequestedModel=gpt-4o): normalize with Model=gpt-4o
+	//    still matches and applies upstream zai-glm-5-3 capability guards (e.g. drops medium effort).
+	aliasPrompt := []byte(`{"messages":[{"role":"user","content":"alias lookup"}]}`)
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "zai-glm-5-3", "RequestedModel": "gpt-4o",
+		"Headers": map[string][]string{"Session-Id": {aSID}}, "Body": aliasPrompt,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	aliasNormEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude", "ToFormat": "openai", "Model": "gpt-4o",
+		"Body": []byte(`{"model":"gpt-4o","reasoning_effort":"medium","messages":[{"role":"user","content":"alias lookup"}]}`),
+	})
+	var aliasNorm payloadResp
+	_ = json.Unmarshal(aliasNormEnv.Result, &aliasNorm)
+	if len(aliasNorm.Body) == 0 || bytes.Contains(aliasNorm.Body, []byte(`"reasoning_effort"`)) {
+		t.Fatalf("expected requested-model alias matched and upstream zai-glm-5-3 effort stripped: %s", aliasNorm.Body)
+	}
+
+	// 6. Gemini pure-text multi-part user turn matches CPA's concatenated translation without newline drift.
+	gemA := []byte(`{"contents":[{"role":"user","parts":[{"text":"first"},{"text":"second"}]}]}`)
+	gemB := []byte(`{"contents":[{"role":"user","parts":[{"text":"other"}]}]}`)
+	gemTranslatedA := []byte(`{"messages":[{"role":"user","content":"firstsecond"}]}`)
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "gemini", "ToFormat": "openai", "Model": "shared", "RequestedModel": "shared",
+		"Headers": map[string][]string{"Session-Id": {aSID}}, "Body": gemA,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "gemini", "ToFormat": "openai", "Model": "shared", "RequestedModel": "shared",
+		"Headers": map[string][]string{"Session-Id": {bSID}}, "Body": gemB,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	gemNormEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "gemini", "ToFormat": "openai", "Model": "shared", "Body": gemTranslatedA,
+	})
+	var gemNorm payloadResp
+	_ = json.Unmarshal(gemNormEnv.Result, &gemNorm)
+	var gemOut map[string]any
+	_ = json.Unmarshal(gemNorm.Body, &gemOut)
+	if gemOut["prompt_cache_key"] != aSID {
+		t.Fatalf("Gemini multi-part fingerprint mismatch: got %v, want %s", gemOut["prompt_cache_key"], aSID)
+	}
+
+	// 7. Capacity pressure (> 512 distinct entries) keeps in-flight A intact instead of wiping table.
+	resetPluginStateForTest()
+	discoveredMu.Lock()
+	mistralCredIDs["m"] = true
+	knownCredIDs["m"] = true
+	discoveredMu.Unlock()
+	inFlightA := []byte(`{"messages":[{"role":"user","content":"first in flight"}]}`)
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "shared", "RequestedModel": "shared",
+		"Headers": map[string][]string{"Session-Id": {aSID}}, "Body": inFlightA,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	for i := 0; i < 600; i++ {
+		markCrossProtoMistralTarget("claude", "shared", "shared", fmt.Sprintf("fp-%d", i), bSID, "", 1)
+	}
+	inFlightEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude", "ToFormat": "openai", "Model": "shared", "Body": inFlightA,
+	})
+	var inFlightResp payloadResp
+	_ = json.Unmarshal(inFlightEnv.Result, &inFlightResp)
+	var inFlightOut map[string]any
+	_ = json.Unmarshal(inFlightResp.Body, &inFlightOut)
+	if inFlightOut["prompt_cache_key"] != aSID {
+		t.Fatalf("capacity rollover dropped in-flight A: got %v, want %s", inFlightOut["prompt_cache_key"], aSID)
+	}
+}
+
+func TestAudit2_ResponseScopingIsolationAndDiscoveryHardening(t *testing.T) {
+	resetPluginStateForTest()
+	origCaller := hostAPICaller
+	t.Cleanup(func() {
+		hostAPICaller = origCaller
+		resetPluginStateForTest()
+	})
+
+	// 1. Strict hostname boundary check for mistral.ai URLs.
+	cfg := DefaultConfig()
+	for _, tc := range []struct {
+		url  string
+		want bool
+	}{
+		{"https://api.mistral.ai/v1", true},
+		{"https://mistral.ai/v1", true},
+		{"https://gateway.example/v1/mistral.ai", false},
+		{"https://notmistral.ai/v1", false},
+	} {
+		if got := isMistralProviderKey("generic", tc.url, cfg); got != tc.want {
+			t.Fatalf("isMistralProviderKey(generic, %q) = %v, want %v", tc.url, got, tc.want)
+		}
+	}
+
+	// 2. Confirmed non-Mistral-only model overrides Mistral model-name pattern AND gates model_length/response_error.
+	discoveredMu.Lock()
+	knownCredIDs["other"] = true
+	discoveredMu.Unlock()
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "openai", "ToFormat": "openai", "Model": "mistral-large-4",
+		"Body":     []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
+		"Metadata": map[string]any{"selected_auth_id": "other"},
+	})
+	for _, payload := range [][]byte{
+		[]byte(`{"choices":[{"message":{"role":"assistant","content":[{"type":"text","text":"native array"}]}}]}`),
+		[]byte(`{"choices":[{"finish_reason":"model_length","response_error":{"x":1},"message":{"content":"answer"}}]}`),
+	} {
+		env := callPluginMethodForTest(t, "response.normalize_before", map[string]any{
+			"FromFormat": "openai", "ToFormat": "openai", "Model": "mistral-large-4", "Body": payload,
+		})
+		var resp payloadResp
+		_ = json.Unmarshal(env.Result, &resp)
+		if len(resp.Body) != 0 {
+			t.Fatalf("confirmed non-Mistral response was mutated: %s", resp.Body)
+		}
+	}
+
+	// 3. Unrelated discovery refresh must NOT erase observed non-Mistral response scoping.
+	resetPluginStateForTest()
+	discoveredMu.Lock()
+	mistralCredIDs["m"] = true
+	knownCredIDs["m"] = true
+	knownCredIDs["n"] = true
+	discoveredMu.Unlock()
+	hostAPICaller = func(method string, payload []byte) ([]byte, bool) {
+		if method == "host.auth.list" {
+			return []byte(`{"files":[{"id":"m","provider":"mistral"},{"id":"n","provider":"other"}]}`), true
+		}
+		return []byte(`{"credentials":[{"id":"m","provider":"mistral","models":["shared"]},{"id":"n","provider":"other","models":["other-alias"]}]}`), true
+	}
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "openai", "ToFormat": "openai", "Model": "shared",
+		"Body":     []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+		"Metadata": map[string]any{"selected_auth_id": "n"},
+	})
+	discoveredMu.Lock()
+	lastDiscovery = time.Time{}
+	discoveredMu.Unlock()
+	_ = callPluginMethodForTest(t, "request.intercept_before", map[string]any{"host_callback_id": "cb-refresh"})
+	respEnv := callPluginMethodForTest(t, "response.normalize_before", map[string]any{
+		"FromFormat": "openai", "ToFormat": "openai", "Model": "shared",
+		"Body": []byte(`{"choices":[{"message":{"content":[{"type":"text","text":"keep array"}]}}]}`),
+	})
+	var respAfter payloadResp
+	_ = json.Unmarshal(respEnv.Result, &respAfter)
+	if len(respAfter.Body) != 0 {
+		t.Fatalf("refresh overwrote observed non-Mistral scope: %s", respAfter.Body)
+	}
+
+	// 4. Partial discovery failure: host.auth.list succeeds while host.auth.models fails -> keeps list classification + coalesces bursts.
+	resetPluginStateForTest()
+	discoveredMu.Lock()
+	lastDiscovery = time.Time{}
+	discoveredMu.Unlock()
+	var listCount, modelsCount atomic.Int32
+	hostAPICaller = func(method string, payload []byte) ([]byte, bool) {
+		if method == "host.auth.list" {
+			listCount.Add(1)
+			return []byte(`{"files":[{"id":"fresh-m","auth_index":"fresh-idx","provider":"mistral"}]}`), true
+		}
+		modelsCount.Add(1)
+		return nil, false
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			refreshCredentials("cb-partial", "fresh-m", "fresh-idx", getConfig())
+		}()
+	}
+	wg.Wait()
+	if !isMistralCredential("fresh-m", "fresh-idx") {
+		t.Fatal("host.auth.list classification discarded when host.auth.models failed")
+	}
+	if listCount.Load() != 1 || modelsCount.Load() != 1 {
+		t.Fatalf("expected burst coalesced to 1 list + 1 models, got list=%d models=%d", listCount.Load(), modelsCount.Load())
+	}
+
+	// 5. Missing auth ID burst coalesces via negative cache.
+	resetPluginStateForTest()
+	listCount.Store(0)
+	modelsCount.Store(0)
+	hostAPICaller = func(method string, payload []byte) ([]byte, bool) {
+		if method == "host.auth.list" {
+			listCount.Add(1)
+			return []byte(`{"files":[{"id":"m","provider":"mistral"}]}`), true
+		}
+		modelsCount.Add(1)
+		return []byte(`{"credentials":[{"id":"m","provider":"mistral","models":["shared"]}]}`), true
+	}
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			refreshCredentials("cb-miss", "unknown-id", "", getConfig())
+		}()
+	}
+	wg.Wait()
+	if listCount.Load() != 1 || modelsCount.Load() != 1 {
+		t.Fatalf("16 concurrent missing-ID misses caused list=%d models=%d", listCount.Load(), modelsCount.Load())
+	}
+
+	// 6. Stale refresh started before plugin.reconfigure must NOT publish removed custom provider.
+	resetPluginStateForTest()
+	if err := updateConfigFromYAML([]byte("providers: [custom-prov]\n")); err != nil {
+		t.Fatal(err)
+	}
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	hostAPICaller = func(method string, payload []byte) ([]byte, bool) {
+		if method == "host.auth.list" {
+			close(entered)
+			<-release
+			return []byte(`{"files":[{"id":"custom-id","provider":"custom-prov"}]}`), true
+		}
+		return []byte(`{"credentials":[{"id":"custom-id","provider":"custom-prov","models":["shared"]}]}`), true
+	}
+	go func() {
+		defer close(done)
+		refreshCredentials("cb-gen", "custom-id", "", getConfig())
+	}()
+	<-entered
+	if err := updateConfigFromYAML(nil); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	<-done
+	if strings.Contains(strings.Join(getConfig().Providers, ","), "custom-prov") {
+		t.Fatal("expected custom-prov provider removed after reconfigure")
+	}
+	if isMistralCredential("custom-id", "") {
+		t.Fatal("stale refresh published removed custom provider as Mistral after reconfigure")
+	}
 }

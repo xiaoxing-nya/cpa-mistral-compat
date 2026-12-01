@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,23 +78,40 @@ type crossProtoTargetInfo struct {
 	ts              time.Time
 	sessionID       string
 	parentSessionID string
+	upstreamModel   string
+	remaining       int
 }
+
+const (
+	discoveryFreshTTL        = 15 * time.Second
+	discoveryNegativeTTL     = 2 * time.Second
+	crossProtoTargetTTL      = 60 * time.Second
+	crossProtoQueueOrphanTTL = 5 * time.Second
+	maxCrossProtoTargets     = 4096
+	maxCrossProtoQueuePerKey = 8
+)
 
 var (
 	activeCfg atomic.Pointer[Config]
+	configGen atomic.Uint64
 
 	refreshMu sync.Mutex
 
-	discoveredMu             sync.RWMutex
-	mistralCredIDs           = map[string]bool{}
-	knownCredIDs             = map[string]bool{}
-	mistralResponseModels    = map[string]bool{}
-	nonMistralResponseModels = map[string]bool{}
-	// Keyed by (SourceFormat, upstreamModel) with a 60s TTL because CPA's
-	// RequestTransformRequest carries no RequestID; concurrent Mistral and
-	// non-Mistral requests on the exact same pair share a known narrow race window.
-	crossProtoMistralTargets = map[string]crossProtoTargetInfo{}
+	discoveredMu                 sync.RWMutex
+	mistralCredIDs               = map[string]bool{}
+	knownCredIDs                 = map[string]bool{}
+	unknownCredCache             = map[string]time.Time{}
+	mistralResponseModels        = map[string]bool{}
+	nonMistralResponseModels     = map[string]bool{}
+	observedMistralRespModels    = map[string]bool{}
+	observedNonMistralRespModels = map[string]bool{}
+	// Keyed by exact (SourceFormat|model|fingerprint) with a 60s TTL because CPA's
+	// RequestTransformRequest carries no RequestID. Per-key FIFO queue keeps concurrent
+	// identical-prompt sessions isolated when delivered in order; unmatched requests pass through.
+	crossProtoMistralTargets = map[string][]crossProtoTargetInfo{}
+	crossProtoBaseCount      = map[string]int{}
 	lastDiscovery            time.Time
+	discoveryBackoffUntil    time.Time
 
 	hostAPICaller = callHostAPI
 )
@@ -361,10 +379,13 @@ func updateConfigFromYAML(raw []byte) error {
 			}
 		}
 	}
+	configGen.Add(1)
 	activeCfg.Store(&cfg)
 
 	discoveredMu.Lock()
 	lastDiscovery = time.Time{}
+	discoveryBackoffUntil = time.Time{}
+	clear(unknownCredCache)
 	discoveredMu.Unlock()
 	return nil
 }
@@ -435,18 +456,16 @@ func buildRegistration() ([]byte, error) {
 }
 
 type requestTransformReq struct {
-	FromFormat string `json:"FromFormat"`
-	ToFormat   string `json:"ToFormat"`
-	Model      string `json:"Model"`
-	Stream     bool   `json:"Stream"`
-	Body       []byte `json:"Body"`
+	FromFormat string          `json:"FromFormat"`
+	ToFormat   string          `json:"ToFormat"`
+	Model      string          `json:"Model"`
+	RawBody    json.RawMessage `json:"Body"`
 }
 
 type responseTransformReq struct {
 	FromFormat string `json:"FromFormat"`
 	ToFormat   string `json:"ToFormat"`
 	Model      string `json:"Model"`
-	Stream     bool   `json:"Stream"`
 	Body       []byte `json:"Body"`
 }
 
@@ -484,38 +503,65 @@ var (
 // When the JSON object contains a large "Body":"..." string (either at the start like map[string]any
 // alphabetical order or after a comma like CPA's struct order), we slice past it directly so
 // encoding/json never validates hundreds of KB of Base64 for non-Mistral traffic.
-func decodeInterceptRequestMeta(request []byte) (requestInterceptReq, error) {
-	var req requestInterceptReq
-	trimmed := bytes.TrimSpace(request)
+// splitEnvelopeBodyString slices out a top-level Base64 "Body":"..." field without decoding it,
+// returning a lightweight copy of the JSON object with "Body":null and the raw quoted string slice.
+func splitEnvelopeBodyString(trimmed []byte) (light []byte, rawBody json.RawMessage, ok bool) {
 	headLen := -1
 	if bytes.HasPrefix(trimmed, markBodyFirst) {
 		headLen = len(markBodyFirst)
 	} else if idx := bytes.Index(trimmed, markBody); idx > 0 {
 		headLen = idx + len(markBody)
 	}
-	if headLen > 0 {
-		valStart := headLen
-		for valStart < len(trimmed) && (trimmed[valStart] == ' ' || trimmed[valStart] == '\t') {
-			valStart++
+	if headLen <= 0 {
+		return nil, nil, false
+	}
+	valStart := headLen
+	for valStart < len(trimmed) && (trimmed[valStart] == ' ' || trimmed[valStart] == '\t') {
+		valStart++
+	}
+	if valStart >= len(trimmed) || trimmed[valStart] != '"' {
+		return nil, nil, false
+	}
+	// Base64 strings never contain quotes or backslashes; find closing quote directly.
+	closeRel := bytes.IndexByte(trimmed[valStart+1:], '"')
+	if closeRel < 0 {
+		return nil, nil, false
+	}
+	valEnd := valStart + 1 + closeRel + 1
+	if bytes.IndexByte(trimmed[valStart+1:valEnd-1], '\\') >= 0 {
+		return nil, nil, false
+	}
+	tail := trimmed[valEnd:]
+	light = make([]byte, 0, headLen+4+len(tail))
+	light = append(light, trimmed[:headLen]...)
+	light = append(light, "null"...)
+	light = append(light, tail...)
+	return light, trimmed[valStart:valEnd], true
+}
+
+// decodeInterceptRequestMeta parses request.intercept_after metadata without Base64-decoding Body.
+func decodeInterceptRequestMeta(request []byte) (requestInterceptReq, error) {
+	var req requestInterceptReq
+	trimmed := bytes.TrimSpace(request)
+	if light, rawBody, ok := splitEnvelopeBodyString(trimmed); ok {
+		if json.Unmarshal(light, &req) == nil {
+			req.RawBody = rawBody
+			return req, nil
 		}
-		if valStart < len(trimmed) && trimmed[valStart] == '"' {
-			// Base64 strings never contain quotes or backslashes; find closing quote directly.
-			closeRel := bytes.IndexByte(trimmed[valStart+1:], '"')
-			if closeRel >= 0 {
-				valEnd := valStart + 1 + closeRel + 1
-				if bytes.IndexByte(trimmed[valStart+1:valEnd-1], '\\') < 0 {
-					// Reconstruct lightweight envelope replacing Body value with null.
-					tail := trimmed[valEnd:]
-					light := make([]byte, 0, headLen+4+len(tail))
-					light = append(light, trimmed[:headLen]...)
-					light = append(light, "null"...)
-					light = append(light, tail...)
-					if json.Unmarshal(light, &req) == nil {
-						req.RawBody = trimmed[valStart:valEnd]
-						return req, nil
-					}
-				}
-			}
+	}
+	err := json.Unmarshal(request, &req)
+	return req, err
+}
+
+// decodeRequestTransformMeta parses request.normalize metadata without Base64-decoding Body
+// so same-protocol or unmatched cross-protocol traffic skips allocating and decoding large payloads.
+func decodeRequestTransformMeta(request []byte) (requestTransformReq, error) {
+	var req requestTransformReq
+	trimmed := bytes.TrimSpace(request)
+	if light, rawBody, ok := splitEnvelopeBodyString(trimmed); ok {
+		if json.Unmarshal(light, &req) == nil {
+			req.RawBody = rawBody
+			return req, nil
 		}
 	}
 	err := json.Unmarshal(request, &req)
@@ -548,13 +594,11 @@ func decodeResponseTransformRequest(request []byte) (responseTransformReq, error
 			FromFormat string `json:"FromFormat"`
 			ToFormat   string `json:"ToFormat"`
 			Model      string `json:"Model"`
-			Stream     bool   `json:"Stream"`
 		}
 		if json.Unmarshal(header, &head) == nil {
 			req.FromFormat = head.FromFormat
 			req.ToFormat = head.ToFormat
 			req.Model = head.Model
-			req.Stream = head.Stream
 			fromFmt := strings.ToLower(strings.TrimSpace(head.FromFormat))
 			if fromFmt != "" && fromFmt != "openai" {
 				return req, nil
@@ -596,32 +640,102 @@ func crossProtoTargetKeyWithFP(fromFmt, model, fp string) string {
 	return base + "|" + fp
 }
 
-func markCrossProtoMistralTarget(fromFmt, model, fp, sessionID, parentSessionID string) {
-	baseKey := crossProtoTargetKey(fromFmt, model)
-	if baseKey == "" {
+func crossProtoBaseOfKey(k string) string {
+	first := strings.IndexByte(k, '|')
+	if first < 0 {
+		return k
+	}
+	rest := k[first+1:]
+	second := strings.IndexByte(rest, '|')
+	if second < 0 {
+		return k
+	}
+	return k[:first+1+second]
+}
+
+func deleteCrossProtoTargetLocked(key string) {
+	if _, exists := crossProtoMistralTargets[key]; !exists {
 		return
+	}
+	delete(crossProtoMistralTargets, key)
+	base := crossProtoBaseOfKey(key)
+	if n := crossProtoBaseCount[base]; n <= 1 {
+		delete(crossProtoBaseCount, base)
+	} else {
+		crossProtoBaseCount[base] = n - 1
+	}
+}
+
+func markCrossProtoMistralTarget(fromFmt, model, upstreamModel, fp, sessionID, parentSessionID string, expectedNormalizeCalls int) {
+	baseKey := crossProtoTargetKey(fromFmt, model)
+	if baseKey == "" || fp == "" {
+		return
+	}
+	fpKey := crossProtoTargetKeyWithFP(fromFmt, model, fp)
+	if fpKey == "" {
+		return
+	}
+	if expectedNormalizeCalls < 1 {
+		expectedNormalizeCalls = 1
 	}
 	now := time.Now()
 	entry := crossProtoTargetInfo{
 		ts:              now,
 		sessionID:       sessionID,
 		parentSessionID: parentSessionID,
+		upstreamModel:   upstreamModel,
+		remaining:       expectedNormalizeCalls,
 	}
 	discoveredMu.Lock()
-	for oldKey, oldEntry := range crossProtoMistralTargets {
-		if now.Sub(oldEntry.ts) > 60*time.Second {
-			delete(crossProtoMistralTargets, oldKey)
+	if len(crossProtoMistralTargets) >= maxCrossProtoTargets {
+		for oldKey, queue := range crossProtoMistralTargets {
+			if len(queue) == 0 || now.Sub(queue[len(queue)-1].ts) > crossProtoTargetTTL {
+				deleteCrossProtoTargetLocked(oldKey)
+			}
+		}
+		if len(crossProtoMistralTargets) >= maxCrossProtoTargets {
+			var oldestKey string
+			var oldestTS time.Time
+			for k, queue := range crossProtoMistralTargets {
+				if len(queue) == 0 {
+					oldestKey = k
+					break
+				}
+				ts := queue[len(queue)-1].ts
+				if oldestKey == "" || ts.Before(oldestTS) {
+					oldestKey = k
+					oldestTS = ts
+				}
+			}
+			if oldestKey != "" {
+				deleteCrossProtoTargetLocked(oldestKey)
+			}
 		}
 	}
-	if len(crossProtoMistralTargets) >= 512 {
-		clear(crossProtoMistralTargets)
+	queue, existed := crossProtoMistralTargets[fpKey]
+	if !existed {
+		crossProtoBaseCount[baseKey]++
+		crossProtoMistralTargets[fpKey] = []crossProtoTargetInfo{entry}
+		discoveredMu.Unlock()
+		return
 	}
-	// Store both the conversation-fingerprinted key (prevents concurrent cross-protocol session mixing)
-	// and the base (fromFmt|model) key as fallback when the translated body lacks a matching fingerprint.
-	if fpKey := crossProtoTargetKeyWithFP(fromFmt, model, fp); fpKey != "" {
-		crossProtoMistralTargets[fpKey] = entry
+	// Drop stale unconsumed entries before appending a new concurrent entry.
+	live := queue[:0]
+	for _, item := range queue {
+		if now.Sub(item.ts) <= crossProtoQueueOrphanTTL {
+			live = append(live, item)
+		}
 	}
-	crossProtoMistralTargets[baseKey] = entry
+	// Refresh in-place if the tail matches the exact same session; otherwise enqueue for FIFO matching.
+	if n := len(live); n > 0 && live[n-1].sessionID == sessionID && live[n-1].parentSessionID == parentSessionID && live[n-1].upstreamModel == upstreamModel {
+		live[n-1] = entry
+	} else {
+		if len(live) >= maxCrossProtoQueuePerKey {
+			live = append(live[:0], live[len(live)-maxCrossProtoQueuePerKey+1:]...)
+		}
+		live = append(live, entry)
+	}
+	crossProtoMistralTargets[fpKey] = live
 	discoveredMu.Unlock()
 }
 
@@ -630,51 +744,76 @@ func hasAnyCrossProtoMistralTarget(fromFmt, model string) bool {
 	if baseKey == "" {
 		return false
 	}
-	prefix := baseKey + "|"
 	discoveredMu.RLock()
-	defer discoveredMu.RUnlock()
-	if _, ok := crossProtoMistralTargets[baseKey]; ok {
+	if crossProtoBaseCount[baseKey] > 0 {
+		discoveredMu.RUnlock()
 		return true
 	}
-	for k := range crossProtoMistralTargets {
-		if strings.HasPrefix(k, prefix) {
+	if len(crossProtoMistralTargets) == 0 || len(crossProtoBaseCount) > 0 {
+		discoveredMu.RUnlock()
+		return false
+	}
+	// Slow fallback only if a test populated crossProtoMistralTargets directly without markCrossProtoMistralTarget.
+	now := time.Now()
+	prefix := baseKey + "|"
+	for k, queue := range crossProtoMistralTargets {
+		if (k == baseKey || strings.HasPrefix(k, prefix)) && len(queue) > 0 && now.Sub(queue[len(queue)-1].ts) <= crossProtoTargetTTL {
+			discoveredMu.RUnlock()
 			return true
 		}
 	}
+	discoveredMu.RUnlock()
 	return false
 }
 
-func clearCrossProtoMistralTarget(fromFmt, model, fp string) {
-	baseKey := crossProtoTargetKey(fromFmt, model)
-	if baseKey == "" {
-		return
-	}
-	discoveredMu.Lock()
-	if fpKey := crossProtoTargetKeyWithFP(fromFmt, model, fp); fpKey != "" {
-		delete(crossProtoMistralTargets, fpKey)
-	}
-	delete(crossProtoMistralTargets, baseKey)
-	discoveredMu.Unlock()
-}
-
 func getCrossProtoMistralTarget(fromFmt, model, fp string) (crossProtoTargetInfo, bool) {
-	baseKey := crossProtoTargetKey(fromFmt, model)
-	if baseKey == "" {
+	fpKey := crossProtoTargetKeyWithFP(fromFmt, model, fp)
+	if fpKey == "" {
 		return crossProtoTargetInfo{}, false
 	}
-	fpKey := crossProtoTargetKeyWithFP(fromFmt, model, fp)
 	now := time.Now()
 	discoveredMu.RLock()
-	if fpKey != "" {
-		if entry, ok := crossProtoMistralTargets[fpKey]; ok && now.Sub(entry.ts) <= 60*time.Second {
-			discoveredMu.RUnlock()
-			return entry, true
-		}
-	}
-	entry, ok := crossProtoMistralTargets[baseKey]
-	discoveredMu.RUnlock()
-	if !ok || now.Sub(entry.ts) > 60*time.Second {
+	queue, ok := crossProtoMistralTargets[fpKey]
+	if !ok || len(queue) == 0 {
+		discoveredMu.RUnlock()
 		return crossProtoTargetInfo{}, false
+	}
+	// Fast path: single live entry needs no write lock.
+	if len(queue) == 1 && now.Sub(queue[0].ts) <= crossProtoTargetTTL {
+		entry := queue[0]
+		discoveredMu.RUnlock()
+		return entry, true
+	}
+	discoveredMu.RUnlock()
+
+	discoveredMu.Lock()
+	defer discoveredMu.Unlock()
+	queue, ok = crossProtoMistralTargets[fpKey]
+	if !ok || len(queue) == 0 {
+		return crossProtoTargetInfo{}, false
+	}
+	// Drop expired entries from head.
+	idx := 0
+	for idx < len(queue) && now.Sub(queue[idx].ts) > crossProtoTargetTTL {
+		idx++
+	}
+	if idx >= len(queue) {
+		deleteCrossProtoTargetLocked(fpKey)
+		return crossProtoTargetInfo{}, false
+	}
+	if idx > 0 {
+		queue = queue[idx:]
+	}
+	entry := queue[0]
+	if len(queue) > 1 {
+		if entry.remaining > 1 {
+			queue[0].remaining--
+			crossProtoMistralTargets[fpKey] = queue
+		} else {
+			crossProtoMistralTargets[fpKey] = queue[1:]
+		}
+	} else {
+		crossProtoMistralTargets[fpKey] = queue
 	}
 	return entry, true
 }
@@ -690,34 +829,61 @@ func noteObservedResponseModel(model string, isMistral bool) {
 	}
 	discoveredMu.Lock()
 	if isMistral {
-		if !nonMistralResponseModels[k] {
-			if len(mistralResponseModels) >= 512 {
-				clear(mistralResponseModels)
-			}
-			mistralResponseModels[k] = true
+		if len(observedMistralRespModels) >= 512 {
+			clear(observedMistralRespModels)
 		}
+		observedMistralRespModels[k] = true
 	} else {
-		if len(nonMistralResponseModels) >= 512 {
-			clear(nonMistralResponseModels)
+		if len(observedNonMistralRespModels) >= 512 {
+			clear(observedNonMistralRespModels)
 		}
-		nonMistralResponseModels[k] = true
-		delete(mistralResponseModels, k)
+		observedNonMistralRespModels[k] = true
 	}
 	discoveredMu.Unlock()
 }
 
-func allowTextOnlyResponseFlatten(model string, cfg Config) bool {
-	if IsMistralTarget(model, "", "", nil, cfg) {
-		return true
-	}
+type responseNormalizationScope uint8
+
+const (
+	responseScopeNone         responseNormalizationScope = iota // Confirmed non-Mistral-only model: pass through completely untouched.
+	responseScopeThinkingOnly                                   // Unknown/ambiguous model: only flatten unambiguous Mistral thinking blocks.
+	responseScopeFullMistral                                    // Confirmed Mistral-only model: full normalization including text-only array flattening.
+)
+
+func resolveResponseNormalizationScope(model string, cfg Config) responseNormalizationScope {
 	k := normResponseModelKey(model)
 	if k == "" {
-		return false
+		return responseScopeThinkingOnly
 	}
 	discoveredMu.RLock()
-	ok := mistralResponseModels[k] && !nonMistralResponseModels[k]
+	obsMistral := observedMistralRespModels[k]
+	obsNonMistral := observedNonMistralRespModels[k]
+	regMistral := mistralResponseModels[k]
+	regNonMistral := nonMistralResponseModels[k]
 	discoveredMu.RUnlock()
-	return ok
+
+	isMistral := obsMistral || regMistral
+	isNonMistral := obsNonMistral || regNonMistral
+
+	// Confirmed non-Mistral-only model (never observed or registered on Mistral):
+	// override even Mistral model-name patterns so another provider serving e.g. "mistral-large-4" stays untouched.
+	if isNonMistral && !isMistral {
+		return responseScopeNone
+	}
+	// Ambiguous shared model served by both Mistral and non-Mistral credentials:
+	// only flatten unambiguous Mistral thinking blocks; keep text-only arrays untouched.
+	if isNonMistral && isMistral {
+		return responseScopeThinkingOnly
+	}
+	// Confirmed Mistral-only model via observation or credential catalog.
+	if isMistral {
+		return responseScopeFullMistral
+	}
+	// Unobserved model: fall back to configured Mistral model patterns.
+	if IsMistralTarget(model, "", "", nil, cfg) {
+		return responseScopeFullMistral
+	}
+	return responseScopeThinkingOnly
 }
 
 func handleMethod(method string, reqBytes []byte) ([]byte, error) {
@@ -783,13 +949,6 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 			noteObservedResponseModel(req.Model, isMistral)
 		}
 		if !isMistral {
-			if srcFmt != "" && srcFmt != "openai" && hasAnyCrossProtoMistralTarget(srcFmt, req.Model) {
-				if reqBody == nil {
-					reqBody = decodeInterceptBody(req.RawBody)
-				}
-				fp := extractCrossProtoFingerprintFromSourceBody(srcFmt, reqBody)
-				clearCrossProtoMistralTarget(srcFmt, req.Model, fp)
-			}
 			return emptyInterceptEnvelope, nil
 		}
 
@@ -797,12 +956,6 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 			reqBody = decodeInterceptBody(req.RawBody)
 		}
 
-		sessionID := extractSessionIDFromRequest(req.Headers, req.Metadata, reqBody)
-		parentSessionID := extractParentSessionIDFromRequest(req.Metadata, sessionID)
-
-		// Compute a clean 36-char root-session UUID for X-Affinity (mirrors official Vibe's
-		// `root_session_id or session_id`) so CPA channels using `headers: { x-affinity: "$X-Affinity" }`
-		// forward a clean Vibe UUID instead of CPA-prefixed `claude:` / `lcp:v1:` / `session:` IDs.
 		var respHeaders map[string][]string
 		setRespHeader := func(k, v string) {
 			if respHeaders == nil {
@@ -815,37 +968,42 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 			if ShouldOverrideUserAgent(currentUA) {
 				setRespHeader("User-Agent", EffectiveVibeUserAgent(cfg))
 			}
-			affinitySeed := parentSessionID
-			if affinitySeed == "" {
-				affinitySeed = sessionID
-			}
-			if affinityUUID := NormalizeToVibeUUID(affinitySeed); affinityUUID != "" {
-				if !strings.EqualFold(extractHeaderCI(req.Headers, "x-affinity"), affinityUUID) {
-					setRespHeader("X-Affinity", affinityUUID)
-				}
-			}
 		}
 
 		if srcFmt == "" || srcFmt == "openai" {
+			headerSID := extractSessionIDFromHeaders(req.Headers)
+			metaSID := extractSessionIDFromHostMetadata(req.Metadata)
+			parentSessionID := extractParentSessionIDFromRequest(req.Metadata, headerSID)
+
 			var outBody []byte
+			resolvedSessionID := headerSID
 			if len(reqBody) > 0 {
 				model := req.Model
 				if model == "" {
 					model = req.RequestedModel
 				}
-				if out, changed := TransformMistralChatRequestWithContext(reqBody, model, cfg, RequestContext{
-					SessionID:       sessionID,
-					ParentSessionID: parentSessionID,
-				}); changed {
+				out, changed, derivedSID := transformMistralChatRequestDetailed(reqBody, model, cfg, RequestContext{
+					SessionID:         headerSID,
+					FallbackSessionID: metaSID,
+					ParentSessionID:   parentSessionID,
+				})
+				if changed {
 					outBody = out
 				}
-				// If sessionID wasn't in headers/metadata/body before transformation, reuse the
-				// conversation-root UUID derived inside TransformMistralChatRequestWithContext for X-Affinity.
-				if cfg.EmulateVibeClient && respHeaders["X-Affinity"] == nil && extractHeaderCI(req.Headers, "x-affinity") == "" {
-					if derived := extractSessionIDFromBody(outBody); derived != "" {
-						if affinityUUID := NormalizeToVibeUUID(derived); affinityUUID != "" {
-							setRespHeader("X-Affinity", affinityUUID)
-						}
+				if derivedSID != "" {
+					resolvedSessionID = derivedSID
+				}
+			} else if resolvedSessionID == "" {
+				resolvedSessionID = metaSID
+			}
+			if cfg.EmulateVibeClient {
+				affinitySeed := extractParentSessionIDFromRequest(req.Metadata, resolvedSessionID)
+				if affinitySeed == "" {
+					affinitySeed = resolvedSessionID
+				}
+				if affinityUUID := NormalizeToVibeUUID(affinitySeed); affinityUUID != "" {
+					if !strings.EqualFold(extractHeaderCI(req.Headers, "x-affinity"), affinityUUID) {
+						setRespHeader("X-Affinity", affinityUUID)
 					}
 				}
 			}
@@ -856,22 +1014,44 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 		}
 
 		// Cross-protocol request (claude / openai-response / gemini -> openai):
-		// strip unsupported source thinking here (before ApplyRequestThinkingDoc reads OriginalRequest),
-		// emulate official Vibe headers, and mark the fingerprinted (SourceFormat, upstreamModel) pair for request.normalize.
-		fp := extractCrossProtoFingerprintFromSourceBody(srcFmt, reqBody)
-		if cfg.EmulateVibeClient && respHeaders["X-Affinity"] == nil && extractHeaderCI(req.Headers, "x-affinity") == "" && fp != "" {
-			// Synthesize a stable root-session UUID from the conversation fingerprint so X-Affinity
-			// and request.normalize's session_id / prompt_cache_key match even without explicit session headers.
-			rootUUID := formatDeterministicUUID("cpa-mistral-compat:cross-root:v1", srcFmt+"|"+strings.ToLower(strings.TrimSpace(stripThinkingSuffix(req.Model)))+"|"+fp)
+		// extract session/fingerprint, strip unsupported source thinking before ApplyRequestThinkingDoc,
+		// emulate official Vibe headers, and record the exact fingerprinted target for request.normalize.
+		sessionID := extractSessionIDFromRequest(req.Headers, req.Metadata, reqBody)
+		parentSessionID := extractParentSessionIDFromRequest(req.Metadata, sessionID)
+		if cfg.EmulateVibeClient {
+			affinitySeed := parentSessionID
+			if affinitySeed == "" {
+				affinitySeed = sessionID
+			}
+			if affinityUUID := NormalizeToVibeUUID(affinitySeed); affinityUUID != "" {
+				if !strings.EqualFold(extractHeaderCI(req.Headers, "x-affinity"), affinityUUID) {
+					setRespHeader("X-Affinity", affinityUUID)
+				}
+			}
+		}
+		fp, rootFP := extractCrossProtoFingerprintsFromSourceBody(srcFmt, reqBody)
+		if cfg.EmulateVibeClient && respHeaders["X-Affinity"] == nil && extractHeaderCI(req.Headers, "x-affinity") == "" && rootFP != "" {
+			// Synthesize a stable root-session UUID from the conversation-root fingerprint so X-Affinity
+			// stays sticky across turns and matches request.normalize's session_id / prompt_cache_key.
+			rootUUID := formatDeterministicUUID("cpa-mistral-compat:cross-root:v1", srcFmt+"|"+strings.ToLower(strings.TrimSpace(stripThinkingSuffix(req.Model)))+"|"+rootFP)
 			sessionID = rootUUID
 			setRespHeader("X-Affinity", rootUUID)
 		}
-		markCrossProtoMistralTarget(srcFmt, req.Model, fp, sessionID, parentSessionID)
 		var outBody []byte
 		if len(reqBody) > 0 {
 			if out, changed := StripUnsupportedSourceThinking(reqBody, srcFmt, req.Model, req.RequestedModel); changed {
 				outBody = out
 			}
+		}
+		expectedNormCalls := 1
+		if len(outBody) > 0 {
+			// When intercept_after mutates Body, CPA's TranslateRequestPair invokes request.normalize
+			// for both originalPayload and working requestPayload.
+			expectedNormCalls = 2
+		}
+		markCrossProtoMistralTarget(srcFmt, req.Model, req.Model, fp, sessionID, parentSessionID, expectedNormCalls)
+		if req.RequestedModel != "" && !strings.EqualFold(strings.TrimSpace(stripThinkingSuffix(req.RequestedModel)), strings.TrimSpace(stripThinkingSuffix(req.Model))) {
+			markCrossProtoMistralTarget(srcFmt, req.RequestedModel, req.Model, fp, sessionID, parentSessionID, expectedNormCalls)
 		}
 		if len(outBody) > 0 || len(respHeaders) > 0 {
 			return okEnvelope(requestInterceptResp{Headers: respHeaders, Body: outBody})
@@ -879,12 +1059,12 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 		return emptyInterceptEnvelope, nil
 
 	case "request.normalize":
-		var req requestTransformReq
-		if err := json.Unmarshal(reqBytes, &req); err != nil {
+		cfg := getConfig()
+		if !cfg.Enabled {
 			return emptyPayloadEnvelope, nil
 		}
-		cfg := getConfig()
-		if !cfg.Enabled || len(req.Body) == 0 {
+		req, err := decodeRequestTransformMeta(reqBytes)
+		if err != nil {
 			return emptyPayloadEnvelope, nil
 		}
 		toFmt := strings.ToLower(strings.TrimSpace(req.ToFormat))
@@ -896,12 +1076,23 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 		if fromFmt == "" || fromFmt == "openai" {
 			return emptyPayloadEnvelope, nil
 		}
-		fp := extractCrossProtoFingerprintFromOpenAIBody(req.Body)
+		if !hasAnyCrossProtoMistralTarget(fromFmt, req.Model) {
+			return emptyPayloadEnvelope, nil
+		}
+		reqBody := decodeInterceptBody(req.RawBody)
+		if len(reqBody) == 0 {
+			return emptyPayloadEnvelope, nil
+		}
+		fp := extractCrossProtoFingerprintFromOpenAIBody(reqBody)
 		targetInfo, ok := getCrossProtoMistralTarget(fromFmt, req.Model, fp)
 		if !ok {
 			return emptyPayloadEnvelope, nil
 		}
-		if out, changed := TransformMistralChatRequestWithContext(req.Body, req.Model, cfg, RequestContext{
+		effectiveModel := targetInfo.upstreamModel
+		if effectiveModel == "" {
+			effectiveModel = req.Model
+		}
+		if out, changed := TransformMistralChatRequestWithContext(reqBody, effectiveModel, cfg, RequestContext{
 			SessionID:       targetInfo.sessionID,
 			ParentSessionID: targetInfo.parentSessionID,
 		}); changed {
@@ -922,8 +1113,11 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 		if fromFmt != "" && fromFmt != "openai" {
 			return emptyPayloadEnvelope, nil
 		}
-		allowTextOnly := allowTextOnlyResponseFlatten(req.Model, cfg)
-		if out, changed := TransformMistralResponseScoped(req.Body, req.Stream, allowTextOnly); changed {
+		scope := resolveResponseNormalizationScope(req.Model, cfg)
+		if scope == responseScopeNone {
+			return emptyPayloadEnvelope, nil
+		}
+		if out, changed := transformMistralResponseWithScope(req.Body, scope); changed {
 			return okEnvelope(payloadResp{Body: out})
 		}
 		return emptyPayloadEnvelope, nil
@@ -960,10 +1154,25 @@ func callHostAPI(method string, payload []byte) ([]byte, bool) {
 	return env.Result, true
 }
 
+func isMistralBaseURL(baseURL string) bool {
+	b := strings.TrimSpace(baseURL)
+	if b == "" {
+		return false
+	}
+	if !strings.Contains(b, "://") {
+		b = "https://" + b
+	}
+	u, err := url.Parse(b)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	return host == "mistral.ai" || strings.HasSuffix(host, ".mistral.ai")
+}
+
 func isMistralProviderKey(provider, baseURL string, cfg Config) bool {
 	p := strings.ToLower(strings.TrimSpace(provider))
-	b := strings.ToLower(strings.TrimSpace(baseURL))
-	if strings.Contains(b, "mistral.ai") || strings.Contains(p, "mistral") {
+	if isMistralBaseURL(baseURL) || strings.Contains(p, "mistral") {
 		return true
 	}
 	for _, cp := range cfg.Providers {
@@ -987,12 +1196,27 @@ func isMistralCredential(authID, authIndex string) bool {
 	return false
 }
 
+func isIDResolvedLocked(id string, now time.Time) bool {
+	if id == "" || knownCredIDs[id] {
+		return true
+	}
+	if exp, ok := unknownCredCache[id]; ok && now.Before(exp) {
+		return true
+	}
+	return false
+}
+
 func isCredentialsFreshLocked(unseenID1, unseenID2 string) bool {
-	fresh := time.Since(lastDiscovery) < 15*time.Second && len(knownCredIDs) > 0
-	if fresh && unseenID1 != "" && !knownCredIDs[unseenID1] {
+	now := time.Now()
+	if !discoveryBackoffUntil.IsZero() && now.Before(discoveryBackoffUntil) {
+		// Short backoff after a failed or empty discovery snapshot coalesces concurrent bursts.
+		return true
+	}
+	fresh := !lastDiscovery.IsZero() && now.Sub(lastDiscovery) < discoveryFreshTTL && len(knownCredIDs) > 0
+	if fresh && !isIDResolvedLocked(unseenID1, now) {
 		fresh = false
 	}
-	if fresh && unseenID2 != "" && !knownCredIDs[unseenID2] {
+	if fresh && !isIDResolvedLocked(unseenID2, now) {
 		fresh = false
 	}
 	return fresh
@@ -1019,10 +1243,12 @@ func refreshCredentials(callbackID, unseenID1, unseenID2 string, cfg Config) {
 		return
 	}
 
+	startGen := configGen.Load()
 	reqBody, _ := json.Marshal(map[string]string{"host_callback_id": callbackID})
 
 	nextMistral := map[string]bool{}
 	nextKnown := map[string]bool{}
+	listOK := false
 
 	if listRaw, ok := hostAPICaller("host.auth.list", reqBody); ok {
 		var listResp struct {
@@ -1034,6 +1260,7 @@ func refreshCredentials(callbackID, unseenID1, unseenID2 string, cfg Config) {
 			} `json:"files"`
 		}
 		if json.Unmarshal(listRaw, &listResp) == nil {
+			listOK = true
 			for _, f := range listResp.Files {
 				if f.ID != "" {
 					nextKnown[f.ID] = true
@@ -1053,66 +1280,94 @@ func refreshCredentials(callbackID, unseenID1, unseenID2 string, cfg Config) {
 		}
 	}
 
-	modelsRaw, ok := hostAPICaller("host.auth.models", reqBody)
-	if !ok {
-		return
-	}
-	var modelsResp struct {
-		Credentials []struct {
-			ID        string   `json:"id"`
-			AuthIndex string   `json:"auth_index"`
-			Provider  string   `json:"provider"`
-			Models    []string `json:"models"`
-		} `json:"credentials"`
-	}
-	if json.Unmarshal(modelsRaw, &modelsResp) != nil {
-		return
-	}
-
-	for _, c := range modelsResp.Credentials {
-		if c.ID != "" {
-			nextKnown[c.ID] = true
-		}
-		if c.AuthIndex != "" {
-			nextKnown[c.AuthIndex] = true
-		}
-		if nextMistral[c.ID] || nextMistral[c.AuthIndex] || isMistralProviderKey(c.Provider, "", cfg) {
-			if c.ID != "" {
-				nextMistral[c.ID] = true
-			}
-			if c.AuthIndex != "" {
-				nextMistral[c.AuthIndex] = true
-			}
-		}
-	}
-
+	modelsOK := false
 	nextMistralModels := map[string]bool{}
 	nextNonMistralModels := map[string]bool{}
-	for _, c := range modelsResp.Credentials {
-		isM := nextMistral[c.ID] || nextMistral[c.AuthIndex] || isMistralProviderKey(c.Provider, "", cfg)
-		for _, m := range c.Models {
-			k := normResponseModelKey(m)
-			if k == "" {
-				continue
-			}
-			if isM {
-				if !nextNonMistralModels[k] {
-					nextMistralModels[k] = true
+	if modelsRaw, ok := hostAPICaller("host.auth.models", reqBody); ok {
+		var modelsResp struct {
+			Credentials []struct {
+				ID        string   `json:"id"`
+				AuthIndex string   `json:"auth_index"`
+				Provider  string   `json:"provider"`
+				Models    []string `json:"models"`
+			} `json:"credentials"`
+		}
+		if json.Unmarshal(modelsRaw, &modelsResp) == nil {
+			modelsOK = true
+			for _, c := range modelsResp.Credentials {
+				if c.ID != "" {
+					nextKnown[c.ID] = true
 				}
-			} else {
-				nextNonMistralModels[k] = true
-				delete(nextMistralModels, k)
+				if c.AuthIndex != "" {
+					nextKnown[c.AuthIndex] = true
+				}
+				if nextMistral[c.ID] || nextMistral[c.AuthIndex] || isMistralProviderKey(c.Provider, "", cfg) {
+					if c.ID != "" {
+						nextMistral[c.ID] = true
+					}
+					if c.AuthIndex != "" {
+						nextMistral[c.AuthIndex] = true
+					}
+				}
+			}
+			for _, c := range modelsResp.Credentials {
+				isM := nextMistral[c.ID] || nextMistral[c.AuthIndex] || isMistralProviderKey(c.Provider, "", cfg)
+				for _, m := range c.Models {
+					k := normResponseModelKey(m)
+					if k == "" {
+						continue
+					}
+					if isM {
+						nextMistralModels[k] = true
+					} else {
+						nextNonMistralModels[k] = true
+					}
+				}
 			}
 		}
 	}
 
+	now := time.Now()
 	discoveredMu.Lock()
-	mistralCredIDs = nextMistral
-	knownCredIDs = nextKnown
-	mistralResponseModels = nextMistralModels
-	nonMistralResponseModels = nextNonMistralModels
-	lastDiscovery = time.Now()
-	discoveredMu.Unlock()
+	defer discoveredMu.Unlock()
+
+	// Do not publish a snapshot computed against a stale config generation.
+	if configGen.Load() != startGen {
+		return
+	}
+
+	if !listOK && !modelsOK {
+		discoveryBackoffUntil = now.Add(discoveryNegativeTTL)
+		return
+	}
+	if len(nextKnown) > 0 || (listOK && modelsOK) {
+		mistralCredIDs = nextMistral
+		knownCredIDs = nextKnown
+	}
+	if modelsOK {
+		mistralResponseModels = nextMistralModels
+		nonMistralResponseModels = nextNonMistralModels
+	}
+	if listOK || modelsOK {
+		lastDiscovery = now
+	}
+	if len(knownCredIDs) == 0 || !modelsOK {
+		discoveryBackoffUntil = now.Add(discoveryNegativeTTL)
+	} else {
+		discoveryBackoffUntil = time.Time{}
+	}
+
+	// Cache missing auth IDs briefly so concurrent bursts for an unknown ID coalesce onto one refresh.
+	if len(unknownCredCache) >= 512 {
+		clear(unknownCredCache)
+	}
+	for _, id := range []string{unseenID1, unseenID2} {
+		if id != "" && !knownCredIDs[id] {
+			unknownCredCache[id] = now.Add(discoveryNegativeTTL)
+		} else if id != "" {
+			delete(unknownCredCache, id)
+		}
+	}
 }
 
 func okEnvelope(v any) ([]byte, error) {
