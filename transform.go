@@ -244,6 +244,8 @@ var forbiddenTopLevelFields = []string{
 	"prompt",
 	"input",
 	"text",
+	"logprobs",
+	"top_logprobs",
 }
 
 var forbiddenTopLevelFieldSet = func() map[string]struct{} {
@@ -272,8 +274,9 @@ var restrictedReasoningEffortLevels = []struct {
 	// GLM 5.3 and GLM 5.3 Flash (zai-glm-5-3, zai-glm-5-3-flash, glm-5.3, etc.): supports low, high, max.
 	{modelPattern: "*glm-5?3*", levels: []string{"low", "high", "max"}},
 
-	// Fallback for other zai-glm aliases (zai-glm-5, zai-glm-latest → GLM 5.3 levels).
+	// Fallback for other GLM-5 aliases (zai-glm-5, zai-glm-latest, glm-5-latest → GLM 5.3 levels).
 	{modelPattern: "*zai-glm*", levels: []string{"low", "high", "max"}},
+	{modelPattern: "*glm-5*", levels: []string{"low", "high", "max"}},
 
 	// Mistral Large 4 (mistral-large-4, mistral-large-4-0, mistral-large-latest) supports low, medium, high.
 	{modelPattern: "mistral-large-4*", levels: []string{"low", "medium", "high"}},
@@ -287,11 +290,74 @@ var restrictedReasoningEffortLevels = []struct {
 	{modelPattern: "magistral-*", levels: []string{"none", "high"}},
 	{modelPattern: "mistral-vibe-*", levels: []string{"none", "high"}},
 
-	// Non-reasoning Mistral models (legacy Mistral Large, Codestral, Ministral, Mistral Code).
+	// Non-reasoning Mistral models (legacy Mistral Large, Codestral, Ministral, Mistral Code, Voxtral).
 	{modelPattern: "mistral-large*", levels: []string{}},
 	{modelPattern: "codestral*", levels: []string{}},
 	{modelPattern: "ministral*", levels: []string{}},
 	{modelPattern: "mistral-code*", levels: []string{}},
+	{modelPattern: "voxtral*", levels: []string{}},
+}
+
+// isKnownNonReasoningModel reports whether model is known to reject reasoning_effort AND replayed thinking blocks (code 3051).
+func isKnownNonReasoningModel(model string) bool {
+	levels, restricted := resolveReasoningEffortSupport(model)
+	return restricted && len(levels) == 0
+}
+
+// nonVisionModelPatterns lists models on Mistral's endpoint with capabilities.vision == false (reject image_url with HTTP 400 code 3051).
+// Order matters: zai-glm-5-3-flash has vision=true and is checked first before *glm-5*.
+var nonVisionModelPatterns = []struct {
+	pattern string
+	vision  bool
+}{
+	{"*glm-5?3-flash*", true},
+	{"*zai-glm*", false},
+	{"*glm-5*", false},
+	{"codestral*", false},
+	{"mistral-code*", false},
+	{"voxtral*", false},
+}
+
+func isKnownNonVisionModel(model string) bool {
+	m := stripThinkingSuffix(model)
+	for _, entry := range nonVisionModelPatterns {
+		if matchPattern(entry.pattern, m) {
+			return !entry.vision
+		}
+	}
+	return false
+}
+
+// max8ImagesModelPatterns lists vision models on Mistral's endpoint that enforce a strict <= 8 images/request cap (HTTP 400 code 3051).
+// Models like mistral-large-4, deepseek-v4-1-flash-1017, and ministral-* accept > 8 images natively and are left uncapped.
+var max8ImagesModelPatterns = []string{
+	"mistral-small*",
+	"mistral-medium*",
+	"magistral-*",
+	"mistral-vibe-*",
+	"mistral-large-24*",
+	"mistral-large-25*",
+	"pixtral*",
+	"*glm-5?3-flash*",
+}
+
+const (
+	maxMistralCappedImages = 8
+	droppedImageNotice     = "[Image removed: only the 8 most recent images are sent]"
+	nonVisionImageNotice   = "[Image]"
+)
+
+func maxAllowedImagesForModel(model string) int {
+	if isKnownNonVisionModel(model) {
+		return 0
+	}
+	m := stripThinkingSuffix(model)
+	for _, pat := range max8ImagesModelPatterns {
+		if matchPattern(pat, m) {
+			return maxMistralCappedImages
+		}
+	}
+	return -1 // unlimited / model-native
 }
 
 // resolveReasoningEffortSupport returns the supported levels and whether the model matched a restricted pattern.
@@ -738,7 +804,32 @@ func TransformMistralChatRequestWithContext(body []byte, envelopeModel string, c
 			}
 		} else {
 			var tcObj map[string]json.RawMessage
-			if json.Unmarshal(tcRaw, &tcObj) != nil || jsonStringValue(tcObj["type"]) != "function" {
+			validTCObj := false
+			if json.Unmarshal(tcRaw, &tcObj) == nil && tcObj != nil {
+				typ := jsonStringValue(tcObj["type"])
+				if typ == "" || typ == "function" {
+					var fnObj map[string]json.RawMessage
+					var fnName string
+					if json.Unmarshal(tcObj["function"], &fnObj) == nil && fnObj != nil {
+						fnName = jsonStringValuePreserveCase(fnObj["name"])
+					} else {
+						fnName = jsonStringValuePreserveCase(tcObj["name"])
+					}
+					if fnName != "" {
+						validTCObj = true
+						cleanFn, _ := marshalNoEscape(map[string]string{"name": fnName})
+						cleanTC, _ := marshalNoEscape(map[string]json.RawMessage{
+							"type":     json.RawMessage(`"function"`),
+							"function": cleanFn,
+						})
+						if !bytes.Equal(bytes.TrimSpace(tcRaw), cleanTC) {
+							root["tool_choice"] = cleanTC
+							changed = true
+						}
+					}
+				}
+			}
+			if !validTCObj {
 				delete(root, "tool_choice")
 				changed = true
 			}
@@ -866,10 +957,10 @@ func TransformMistralChatRequestWithContext(body []byte, envelopeModel string, c
 		}
 	}
 
-	// 6. Transform messages
+	// 6. Transform messages (including model-aware reasoning replay & image budget enforcement)
 	var rawMsgs []json.RawMessage
 	if err := json.Unmarshal(root["messages"], &rawMsgs); err == nil && len(rawMsgs) > 0 {
-		msgsChanged, newMsgs := transformMessages(rawMsgs, cfg)
+		msgsChanged, newMsgs := transformMessagesForModel(rawMsgs, targetModel, cfg)
 		if msgsChanged {
 			root["messages"], _ = marshalNoEscape(newMsgs)
 			rawMsgs = newMsgs
@@ -1240,7 +1331,7 @@ func applyVibeMetadataEmulation(
 		for k, v := range existing {
 			_, isOfficial := officialVibeMetadataKeys[k]
 			_, isConfigured := extraMeta[k]
-			if (!isOfficial && !isConfigured) || isRawMissingOrEmpty(v, true) {
+			if (!isOfficial && !isConfigured) || !isValidMistralMetadataValue(v) {
 				delete(existing, k)
 				changed = true
 			}
@@ -1389,21 +1480,55 @@ func deriveFallbackSessionID(rawMsgs []json.RawMessage, model string) string {
 	return formatDeterministicUUID("cpa-mistral-compat:conv-root:v1", b.String())
 }
 
-func shortTextDigest(text string) string {
-	t := strings.TrimSpace(text)
-	if t == "" {
+func combineSystemAndUserDigest(sysText, userText string) string {
+	s := strings.TrimSpace(sysText)
+	u := strings.TrimSpace(userText)
+	if s == "" && u == "" {
 		return ""
 	}
-	if len(t) > 512 {
-		t = t[:512]
+	if len(s) > 1024 {
+		s = s[:1024]
 	}
-	sum := sha256.Sum256([]byte(t))
+	if len(u) > 512 {
+		u = u[:512]
+	}
+	var seed string
+	if s != "" {
+		seed = "sys:" + s + "\x00usr:" + u
+	} else {
+		seed = u
+	}
+	sum := sha256.Sum256([]byte(seed))
 	return hex.EncodeToString(sum[:8])
 }
 
-// extractCrossProtoFingerprintFromSourceBody extracts a compact digest of the first user turn
-// from Claude, OpenAI Responses, or Gemini source request payloads so concurrent cross-protocol
-// requests targeting the same model do not overwrite each other's session metadata.
+func extractGeminiPartsText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var obj struct {
+		Parts []struct {
+			Text string `json:"text"`
+		} `json:"parts"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range obj.Parts {
+		if t := strings.TrimSpace(p.Text); t != "" {
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(t)
+		}
+	}
+	return b.String()
+}
+
+// extractCrossProtoFingerprintFromSourceBody extracts a compact digest of leading system instructions
+// plus the first user turn from Claude, OpenAI Responses, or Gemini source request payloads so concurrent
+// cross-protocol requests targeting the same model do not overwrite each other's session metadata.
 func extractCrossProtoFingerprintFromSourceBody(sourceFormat string, body []byte) string {
 	if len(body) == 0 {
 		return ""
@@ -1414,47 +1539,67 @@ func extractCrossProtoFingerprintFromSourceBody(sourceFormat string, body []byte
 	}
 	switch strings.ToLower(strings.TrimSpace(sourceFormat)) {
 	case "claude":
+		sysTxt := extractTextForSessionSeed(root["system"])
+		var userTxt string
 		var msgs []json.RawMessage
 		if json.Unmarshal(root["messages"], &msgs) == nil {
-			return extractFirstUserTextDigestFromMessages(msgs)
+			userTxt = extractFirstUserTextFromMessages(msgs)
 		}
+		return combineSystemAndUserDigest(sysTxt, userTxt)
 	case "openai-response":
-		inpRaw, ok := root["input"]
-		if !ok {
-			return ""
+		sysParts := make([]string, 0, 2)
+		if inst := extractTextForSessionSeed(root["instructions"]); inst != "" {
+			sysParts = append(sysParts, inst)
 		}
-		if s := extractTextForSessionSeed(inpRaw); s != "" {
-			return shortTextDigest(s)
-		}
-		var items []json.RawMessage
-		if json.Unmarshal(inpRaw, &items) == nil {
-			for _, itemRaw := range items {
-				var item map[string]json.RawMessage
-				if json.Unmarshal(itemRaw, &item) != nil || item == nil {
-					continue
-				}
-				if jsonStringValue(item["role"]) == "user" {
-					if txt := extractTextForSessionSeed(item["content"]); txt != "" {
-						return shortTextDigest(txt)
+		var userTxt string
+		if inpRaw, ok := root["input"]; ok {
+			if s := extractTextForSessionSeed(inpRaw); s != "" {
+				userTxt = s
+			} else {
+				var items []json.RawMessage
+				if json.Unmarshal(inpRaw, &items) == nil {
+					for _, itemRaw := range items {
+						var item map[string]json.RawMessage
+						if json.Unmarshal(itemRaw, &item) != nil || item == nil {
+							continue
+						}
+						switch jsonStringValue(item["role"]) {
+						case "system", "developer":
+							if userTxt == "" {
+								if txt := extractTextForSessionSeed(item["content"]); txt != "" {
+									sysParts = append(sysParts, txt)
+								}
+							}
+						case "user":
+							if userTxt == "" {
+								userTxt = extractTextForSessionSeed(item["content"])
+							}
+						}
 					}
 				}
 			}
 		}
+		return combineSystemAndUserDigest(strings.Join(sysParts, "\n"), userTxt)
 	case "gemini":
-		contentsRaw := root["contents"]
-		if len(contentsRaw) == 0 {
+		container := root
+		if _, hasC := root["contents"]; !hasC {
 			var reqObj map[string]json.RawMessage
 			if json.Unmarshal(root["request"], &reqObj) == nil && reqObj != nil {
-				contentsRaw = reqObj["contents"]
+				container = reqObj
 			}
 		}
+		sysTxt := extractGeminiPartsText(container["systemInstruction"])
+		if sysTxt == "" {
+			sysTxt = extractGeminiPartsText(container["system_instruction"])
+		}
+		var userTxt string
 		var contents []struct {
 			Role  string `json:"role"`
 			Parts []struct {
 				Text string `json:"text"`
 			} `json:"parts"`
 		}
-		if json.Unmarshal(contentsRaw, &contents) == nil {
+		if json.Unmarshal(container["contents"], &contents) == nil {
 			for _, c := range contents {
 				r := strings.ToLower(strings.TrimSpace(c.Role))
 				if r == "" || r == "user" {
@@ -1468,16 +1613,18 @@ func extractCrossProtoFingerprintFromSourceBody(sourceFormat string, body []byte
 						}
 					}
 					if b.Len() > 0 {
-						return shortTextDigest(b.String())
+						userTxt = b.String()
+						break
 					}
 				}
 			}
 		}
+		return combineSystemAndUserDigest(sysTxt, userTxt)
 	}
 	return ""
 }
 
-func extractFirstUserTextDigestFromMessages(rawMsgs []json.RawMessage) string {
+func extractFirstUserTextFromMessages(rawMsgs []json.RawMessage) string {
 	for _, rm := range rawMsgs {
 		var msg map[string]json.RawMessage
 		if json.Unmarshal(rm, &msg) != nil || msg == nil {
@@ -1485,7 +1632,7 @@ func extractFirstUserTextDigestFromMessages(rawMsgs []json.RawMessage) string {
 		}
 		if jsonStringValue(msg["role"]) == "user" {
 			if txt := extractTextForSessionSeed(msg["content"]); txt != "" {
-				return shortTextDigest(txt)
+				return txt
 			}
 		}
 	}
@@ -1502,7 +1649,30 @@ func extractCrossProtoFingerprintFromOpenAIBody(body []byte) string {
 	if json.Unmarshal(body, &root) != nil || len(root.Messages) == 0 {
 		return ""
 	}
-	return extractFirstUserTextDigestFromMessages(root.Messages)
+	var sysParts []string
+	var userTxt string
+	for _, rm := range root.Messages {
+		var msg map[string]json.RawMessage
+		if json.Unmarshal(rm, &msg) != nil || msg == nil {
+			continue
+		}
+		switch jsonStringValue(msg["role"]) {
+		case "system", "developer":
+			if userTxt == "" {
+				if txt := extractTextForSessionSeed(msg["content"]); txt != "" {
+					sysParts = append(sysParts, txt)
+				}
+			}
+		case "user":
+			if userTxt == "" {
+				userTxt = extractTextForSessionSeed(msg["content"])
+			}
+		}
+		if userTxt != "" {
+			break
+		}
+	}
+	return combineSystemAndUserDigest(strings.Join(sysParts, "\n"), userTxt)
 }
 
 func extraBodyNeedsSessionID(v any) bool {
@@ -1574,6 +1744,37 @@ func isRawMissingOrEmpty(raw json.RawMessage, exists bool) bool {
 	return false
 }
 
+// isValidMistralMetadataValue reports whether raw is a non-empty JSON string.
+// Mistral's Chat API schema defines metadata as dict[str, str] and rejects numbers, booleans,
+// arrays, objects, null, and empty strings with HTTP 422.
+func isValidMistralMetadataValue(raw json.RawMessage) bool {
+	var s string
+	if json.Unmarshal(bytes.TrimSpace(raw), &s) != nil {
+		return false
+	}
+	return strings.TrimSpace(s) != ""
+}
+
+func stringifyMetadataScalar(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		if strings.TrimSpace(x) == "" {
+			return "", false
+		}
+		return x, true
+	case int:
+		return strconv.Itoa(x), true
+	case int64:
+		return strconv.FormatInt(x, 10), true
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64), true
+	case bool:
+		return strconv.FormatBool(x), true
+	default:
+		return "", false
+	}
+}
+
 // applyDefaultExtraBody merges default extra fields into root without overwriting existing non-empty values.
 // Nested objects (such as metadata) are recursively default-merged; for metadata, empty/null values are also
 // pruned so Mistral does not reject them with 422 "metadata value cannot be empty".
@@ -1589,13 +1790,22 @@ func applyDefaultExtraBody(root map[string]json.RawMessage, extra map[string]any
 				existing = make(map[string]json.RawMessage, len(defMap))
 			}
 			objChanged := false
-			if key == "metadata" && wasValidObj {
-				for mk, mv := range existing {
-					if isRawMissingOrEmpty(mv, true) {
-						delete(existing, mk)
-						objChanged = true
+			if key == "metadata" {
+				if wasValidObj {
+					for mk, mv := range existing {
+						if !isValidMistralMetadataValue(mv) {
+							delete(existing, mk)
+							objChanged = true
+						}
 					}
 				}
+				coercedMeta := make(map[string]any, len(defMap))
+				for mk, mv := range defMap {
+					if s, ok := stringifyMetadataScalar(mv); ok {
+						coercedMeta[mk] = s
+					}
+				}
+				defMap = coercedMeta
 			}
 			if applyDefaultExtraBody(existing, defMap, sessionID) {
 				objChanged = true
@@ -1635,11 +1845,16 @@ func applyDefaultExtraBody(root map[string]json.RawMessage, extra map[string]any
 	return changed
 }
 
+func isMeaningfulReasoningText(s string) bool {
+	t := strings.TrimSpace(s)
+	return t != "" && t != "[reasoning unavailable]"
+}
+
 func extractMessageReasoning(m map[string]json.RawMessage) string {
 	for _, f := range []string{"reasoning_content", "reasoning", "reasoning_text"} {
 		if raw, ok := m[f]; ok {
 			var s string
-			if json.Unmarshal(raw, &s) == nil && s != "" {
+			if json.Unmarshal(raw, &s) == nil && isMeaningfulReasoningText(s) {
 				return s
 			}
 		}
@@ -1658,7 +1873,9 @@ func extractMessageReasoning(m map[string]json.RawMessage) string {
 					b.WriteString(d.Summary)
 				}
 			}
-			return b.String()
+			if out := b.String(); isMeaningfulReasoningText(out) {
+				return out
+			}
 		}
 	}
 	return ""
@@ -1957,13 +2174,128 @@ func isJSONStringWhitespaceOnly(val []byte) bool {
 				i++
 				continue
 			}
+			if next == 'u' && i+5 < len(val) {
+				esc := strings.ToLower(string(val[i+2 : i+6]))
+				if esc == "0020" || esc == "0009" || esc == "000a" || esc == "000d" {
+					i += 5
+					continue
+				}
+			}
 		}
 		return false
 	}
 	return true
 }
 
-func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawMessage) {
+func stripThinkingBlocksFromContentArray(raw json.RawMessage) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' || !bytes.Contains(trimmed, []byte(`"thinking"`)) {
+		return raw, false
+	}
+	var parts []map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &parts) != nil {
+		return raw, false
+	}
+	kept := make([]map[string]json.RawMessage, 0, len(parts))
+	removed := false
+	for _, p := range parts {
+		if jsonStringValue(p["type"]) == "thinking" {
+			removed = true
+			continue
+		}
+		kept = append(kept, p)
+	}
+	if !removed {
+		return raw, false
+	}
+	if len(kept) == 0 {
+		return json.RawMessage(`""`), true
+	}
+	if out, err := marshalNoEscape(kept); err == nil {
+		return out, true
+	}
+	return raw, false
+}
+
+// enforceMessageImageBudget caps or replaces `image_url` blocks from newest to oldest across messages
+// to match Mistral Vibe's `_keep_recent_images` (8-image cap) and `TEXT_ONLY` (`[Image]`) handling.
+func enforceMessageImageBudget(msgs []json.RawMessage, maxImages int) ([]json.RawMessage, bool) {
+	if maxImages < 0 || len(msgs) == 0 {
+		return msgs, false
+	}
+	hasAnyImage := false
+	for _, rm := range msgs {
+		if bytes.Contains(rm, []byte(`"image_url"`)) {
+			hasAnyImage = true
+			break
+		}
+	}
+	if !hasAnyImage {
+		return msgs, false
+	}
+
+	replacementText := droppedImageNotice
+	if maxImages == 0 {
+		replacementText = nonVisionImageNotice
+	}
+	replacementChunk, _ := marshalNoEscape(map[string]string{
+		"type": "text",
+		"text": replacementText,
+	})
+
+	out := make([]json.RawMessage, len(msgs))
+	copy(out, msgs)
+	keptImages := 0
+	changed := false
+
+	for mIdx := len(out) - 1; mIdx >= 0; mIdx-- {
+		if !bytes.Contains(out[mIdx], []byte(`"image_url"`)) {
+			continue
+		}
+		var m map[string]json.RawMessage
+		if json.Unmarshal(out[mIdx], &m) != nil || m == nil {
+			continue
+		}
+		cTrim := bytes.TrimSpace(m["content"])
+		if len(cTrim) == 0 || cTrim[0] != '[' {
+			continue
+		}
+		var parts []json.RawMessage
+		if json.Unmarshal(cTrim, &parts) != nil || len(parts) == 0 {
+			continue
+		}
+		msgChanged := false
+		for pIdx := len(parts) - 1; pIdx >= 0; pIdx-- {
+			if !bytes.Contains(parts[pIdx], []byte(`"image_url"`)) {
+				continue
+			}
+			var meta struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(parts[pIdx], &meta) != nil || !strings.EqualFold(strings.TrimSpace(meta.Type), "image_url") {
+				continue
+			}
+			if keptImages < maxImages {
+				keptImages++
+				continue
+			}
+			parts[pIdx] = replacementChunk
+			msgChanged = true
+			changed = true
+		}
+		if msgChanged {
+			if newContent, err := marshalNoEscape(parts); err == nil {
+				m["content"] = newContent
+				if newMsg, err := marshalNoEscape(m); err == nil {
+					out[mIdx] = newMsg
+				}
+			}
+		}
+	}
+	return out, changed
+}
+
+func transformMessagesForModel(rawMsgs []json.RawMessage, targetModel string, cfg Config) (bool, []json.RawMessage) {
 	if len(rawMsgs) == 0 {
 		return false, rawMsgs
 	}
@@ -2106,6 +2438,14 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 			kept = append(kept, slot)
 
 		case "assistant":
+			nonReasoning := isKnownNonReasoningModel(targetModel)
+			if nonReasoning {
+				if strippedC, sChg := stripThinkingBlocksFromContentArray(m["content"]); sChg {
+					m["content"] = strippedC
+					slot.modified = true
+					changed = true
+				}
+			}
 			hadReasoningField := false
 			for _, rf := range messageReasoningFields {
 				if _, ok := m[rf]; ok {
@@ -2119,7 +2459,7 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 				}
 				slot.modified = true
 				changed = true
-				if cfg.ConvertThinkingHistory && strings.TrimSpace(think) != "" {
+				if cfg.ConvertThinkingHistory && !nonReasoning && strings.TrimSpace(think) != "" {
 					cTrim := bytes.TrimSpace(m["content"])
 					var existingList []json.RawMessage
 					var existingStr string
@@ -2283,7 +2623,13 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 		}
 	}
 
+	maxImages := maxAllowedImagesForModel(targetModel)
 	if !changed {
+		if maxImages >= 0 {
+			if capped, imgChg := enforceMessageImageBudget(rawMsgs, maxImages); imgChg {
+				return true, capped
+			}
+		}
 		return false, rawMsgs
 	}
 	res := make([]json.RawMessage, 0, len(kept))
@@ -2294,6 +2640,11 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 		}
 		if b, err := marshalNoEscape(slot.m); err == nil {
 			res = append(res, b)
+		}
+	}
+	if maxImages >= 0 {
+		if capped, imgChg := enforceMessageImageBudget(res, maxImages); imgChg {
+			res = capped
 		}
 	}
 	return true, res

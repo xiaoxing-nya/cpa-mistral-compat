@@ -790,7 +790,7 @@ func TestRequestInterceptAfter_VibeUserAgentEmulationAndBilingualConfigFields(t 
 	if err := json.Unmarshal(regEnv.Result, &reg); err != nil {
 		t.Fatal(err)
 	}
-	if reg.Metadata.Version != "0.3.1" {
+	if reg.Metadata.Version != "0.3.2" {
 		t.Fatalf("version = %q, want 0.3.0", reg.Metadata.Version)
 	}
 	seenFields := map[string]bool{}
@@ -1010,4 +1010,257 @@ func TestRequestInterceptAfter_CleanXAffinityUUIDAndConcurrentCrossProtoIsolatio
 	if len(skipResp.Body) != 0 || len(skipResp.Headers) != 0 {
 		t.Fatalf("expected non-Mistral large body untouched, got %+v", skipResp)
 	}
+}
+
+func TestAudit_CrossProtoSystemFingerprintAndNonMistralIsolation(t *testing.T) {
+	resetPluginStateForTest()
+	t.Cleanup(resetPluginStateForTest)
+	discoveredMu.Lock()
+	mistralCredIDs["openai-compatibility:mistral:aaa"] = true
+	knownCredIDs["openai-compatibility:mistral:aaa"] = true
+	knownCredIDs["openai-compatibility:other:bbb"] = true
+	discoveredMu.Unlock()
+
+	// 1. Two concurrent Claude sessions with IDENTICAL first user text ("继续")
+	//    but DIFFERENT system prompts -> must stay strictly isolated!
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "claude",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers":        map[string][]string{"X-Claude-Code-Session-Id": {"11111111-1111-4111-8111-111111111111"}},
+		"Body":           []byte(`{"model":"mistral-large-4","system":"Project Alpha repo","messages":[{"role":"user","content":"继续"}]}`),
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:mistral:aaa"},
+	})
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "claude",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers":        map[string][]string{"X-Claude-Code-Session-Id": {"22222222-2222-4222-8222-222222222222"}},
+		"Body":           []byte(`{"model":"mistral-large-4","system":"Project Beta repo","messages":[{"role":"user","content":"继续"}]}`),
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:mistral:aaa"},
+	})
+
+	// 2. A third NON-Mistral Claude request on the exact same model name ("mistral-large-4") arrives:
+	//    clears baseKey and its own fingerprint ("Project Gamma"), WITHOUT wiping Alpha or Beta!
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "claude",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Body":           []byte(`{"model":"mistral-large-4","system":"Project Gamma non-mistral","messages":[{"role":"user","content":"继续"}]}`),
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:other:bbb"},
+	})
+
+	normGamma := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude",
+		"ToFormat":   "openai",
+		"Model":      "mistral-large-4",
+		"Body":       []byte(`{"model":"mistral-large-4","messages":[{"role":"system","content":"Project Gamma non-mistral"},{"role":"user","content":"继续"}]}`),
+	})
+	var respGamma payloadResp
+	_ = json.Unmarshal(normGamma.Result, &respGamma)
+	if len(respGamma.Body) != 0 {
+		t.Fatalf("Non-Mistral Gamma request was unexpectedly transformed! body=%s", respGamma.Body)
+	}
+
+	for _, tc := range []struct {
+		sys  string
+		uuid string
+	}{
+		{"Project Alpha repo", "11111111-1111-4111-8111-111111111111"},
+		{"Project Beta repo", "22222222-2222-4222-8222-222222222222"},
+	} {
+		env := callPluginMethodForTest(t, "request.normalize", map[string]any{
+			"FromFormat": "claude",
+			"ToFormat":   "openai",
+			"Model":      "mistral-large-4",
+			"Body":       []byte(`{"model":"mistral-large-4","messages":[{"role":"system","content":"` + tc.sys + `"},{"role":"user","content":"继续"}]}`),
+		})
+		var pr payloadResp
+		_ = json.Unmarshal(env.Result, &pr)
+		var out map[string]any
+		_ = json.Unmarshal(pr.Body, &out)
+		if out["prompt_cache_key"] != tc.uuid {
+			t.Fatalf("sys=%q got prompt_cache_key=%v, want %s", tc.sys, out["prompt_cache_key"], tc.uuid)
+		}
+	}
+
+	// 3. Responses (instructions + input items) and Gemini (systemInstruction + request wrapper) fingerprints
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai-response",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers":        map[string][]string{"Session-Id": {"33333333-3333-4333-8333-333333333333"}},
+		"Body":           []byte(`{"model":"mistral-large-4","instructions":"Resp Sys","input":[{"role":"user","content":[{"type":"input_text","text":"hello resp"}]}]}`),
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:mistral:aaa"},
+	})
+	normResp := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "openai-response",
+		"ToFormat":   "openai",
+		"Model":      "mistral-large-4",
+		"Body":       []byte(`{"model":"mistral-large-4","messages":[{"role":"system","content":"Resp Sys"},{"role":"user","content":"hello resp"}]}`),
+	})
+	var prResp payloadResp
+	_ = json.Unmarshal(normResp.Result, &prResp)
+	var outResp map[string]any
+	_ = json.Unmarshal(prResp.Body, &outResp)
+	if outResp["prompt_cache_key"] != "33333333-3333-4333-8333-333333333333" {
+		t.Fatalf("responses fingerprint mismatch: %v", outResp["prompt_cache_key"])
+	}
+
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "gemini",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers":        map[string][]string{"Session-Id": {"44444444-4444-4444-8444-444444444444"}},
+		"Body":           []byte(`{"request":{"systemInstruction":{"parts":[{"text":"Gem Sys"}]},"contents":[{"role":"user","parts":[{"text":"hello gem"}]}]}}`),
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:mistral:aaa"},
+	})
+	normGem := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "gemini",
+		"ToFormat":   "openai",
+		"Model":      "mistral-large-4",
+		"Body":       []byte(`{"model":"mistral-large-4","messages":[{"role":"system","content":"Gem Sys"},{"role":"user","content":"hello gem"}]}`),
+	})
+	var prGem payloadResp
+	_ = json.Unmarshal(normGem.Result, &prGem)
+	var outGem map[string]any
+	_ = json.Unmarshal(prGem.Body, &outGem)
+	if outGem["prompt_cache_key"] != "44444444-4444-4444-8444-444444444444" {
+		t.Fatalf("gemini fingerprint mismatch: %v", outGem["prompt_cache_key"])
+	}
+}
+
+func TestHandleMethod_LifecycleFallbackAndEdgeBranches(t *testing.T) {
+	resetPluginStateForTest()
+	t.Cleanup(resetPluginStateForTest)
+
+	for _, m := range []string{"plugin.quiesce", "plugin.shutdown"} {
+		raw, err := handleMethod(m, nil)
+		if err != nil {
+			t.Fatalf("%s returned error: %v", m, err)
+		}
+		var env envelope
+		if json.Unmarshal(raw, &env) != nil || !env.OK {
+			t.Fatalf("%s bad envelope: %s", m, raw)
+		}
+	}
+	unkRaw, _ := handleMethod("unknown.rpc", nil)
+	var unkEnv envelope
+	_ = json.Unmarshal(unkRaw, &unkEnv)
+	if unkEnv.OK || unkEnv.Error == nil || unkEnv.Error.Code != "unknown_method" {
+		t.Fatalf("expected unknown_method error, got %s", unkRaw)
+	}
+	badLC, _ := handleMethod("plugin.reconfigure", []byte(`{bad`))
+	var badEnv envelope
+	_ = json.Unmarshal(badLC, &badEnv)
+	if badEnv.OK || badEnv.Error == nil || badEnv.Error.Code != "bad_request" {
+		t.Fatalf("expected bad_request error, got %s", badLC)
+	}
+
+	directYAML := []byte("enabled: true\nvibe_version: \"3.2.0\"\nmodels: \"mistral*, custom-m*\"\nproviders: [\"mistral, my-prov\"]\nextra_body:\n  metadata:\n    custom_flag: true\n    custom_int: 7\n")
+	if err := updateConfigFromYAML(directYAML); err != nil {
+		t.Fatalf("direct YAML failed: %v", err)
+	}
+	cfg := getConfig()
+	if EffectiveVibeVersion(cfg) != "3.2.0" {
+		t.Fatalf("expected vibe_version 3.2.0, got %s", EffectiveVibeVersion(cfg))
+	}
+	if !IsMistralTarget("", "", "my-prov", nil, cfg) || !IsMistralTarget("my-prov/anything", "", "", nil, cfg) {
+		t.Fatalf("expected my-prov provider match")
+	}
+	if !IsMistralTarget("", "", "", []byte(`{"model":"custom-m-1"}`), cfg) {
+		t.Fatalf("expected body model fallback match for custom-m-1")
+	}
+
+	for _, bad := range []string{
+		"models: 123\n",
+		"providers: [123]\n",
+		"extra_body:\n  123: badkey\n",
+	} {
+		if err := updateConfigFromYAML([]byte(bad)); err == nil {
+			t.Fatalf("expected error for YAML %q", bad)
+		}
+	}
+
+	calls := 0
+	hostAPICaller = func(method string, payload []byte) ([]byte, bool) {
+		calls++
+		if method == "host.auth.list" {
+			return []byte(`{"files":[{"id":"m-cred","auth_index":"idx-1","provider":"my-prov","base_url":"https://api.mistral.ai/v1"}]}`), true
+		}
+		if method == "host.auth.models" {
+			return []byte(`{"credentials":[{"id":"m-cred","auth_index":"idx-1","provider":"my-prov","models":["custom-m-1"]}]}`), true
+		}
+		return nil, false
+	}
+	_ = callPluginMethodForTest(t, "request.intercept_before", map[string]any{
+		"host_callback_id": "cb-1",
+	})
+	if calls == 0 || !isMistralCredential("", "idx-1") {
+		t.Fatalf("expected intercept_before to discover credential idx-1, calls=%d", calls)
+	}
+
+	legEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "openai",
+		"ToFormat":     "openai",
+		"Model":        "mistral-large-4",
+		"Body":         []byte(`{"model":"mistral-large-4","seed":42,"messages":[{"role":"user","content":"hi"}]}`),
+	})
+	var legResp requestInterceptResp
+	_ = json.Unmarshal(legEnv.Result, &legResp)
+	if !bytes.Contains(legResp.Body, []byte(`"random_seed":42`)) {
+		t.Fatalf("expected legacy fallback to transform mistral-large-4, got %s", legResp.Body)
+	}
+
+	toClaudeEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude",
+		"ToFormat":     "claude",
+		"Model":        "claude-sonnet-4-5",
+		"Body":         []byte(`{"model":"claude-sonnet-4-5"}`),
+	})
+	var toClaudeResp requestInterceptResp
+	_ = json.Unmarshal(toClaudeEnv.Result, &toClaudeResp)
+	if len(toClaudeResp.Body) != 0 || len(toClaudeResp.Headers) != 0 {
+		t.Fatalf("expected non-openai ToFormat skipped")
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 20; iter++ {
+				reqA, _ := json.Marshal(map[string]any{
+					"SourceFormat":   "claude",
+					"ToFormat":       "openai",
+					"Model":          "mistral-large-4",
+					"RequestedModel": "mistral-large-4",
+					"Body":           []byte(`{"model":"mistral-large-4","system":"sys","messages":[{"role":"user","content":"hi"}]}`),
+					"Metadata":       map[string]any{"selected_auth_index": "idx-1"},
+				})
+				_, _ = handleMethod("request.intercept_after", reqA)
+				reqN, _ := json.Marshal(map[string]any{
+					"FromFormat": "claude",
+					"ToFormat":   "openai",
+					"Model":      "mistral-large-4",
+					"Body":       []byte(`{"model":"mistral-large-4","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}`),
+				})
+				_, _ = handleMethod("request.normalize", reqN)
+				reqR, _ := json.Marshal(map[string]any{
+					"FromFormat": "openai",
+					"ToFormat":   "claude",
+					"Model":      "mistral-large-4",
+					"Stream":     false,
+					"Body":       []byte(`{"choices":[{"finish_reason":"model_length","message":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"t"}]},{"type":"text","text":"ok"}]}}]}`),
+				})
+				_, _ = handleMethod("response.normalize_before", reqR)
+			}
+		}()
+	}
+	wg.Wait()
 }

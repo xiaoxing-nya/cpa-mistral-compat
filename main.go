@@ -22,7 +22,7 @@ const (
 	abiVersion      uint32 = 1
 	schemaVersion   uint32 = 7
 	pluginName             = "cpa-mistral-compat"
-	pluginVersion          = "0.3.1"
+	pluginVersion          = "0.3.2"
 	maxRequestBytes        = 1 << 30
 )
 
@@ -625,6 +625,25 @@ func markCrossProtoMistralTarget(fromFmt, model, fp, sessionID, parentSessionID 
 	discoveredMu.Unlock()
 }
 
+func hasAnyCrossProtoMistralTarget(fromFmt, model string) bool {
+	baseKey := crossProtoTargetKey(fromFmt, model)
+	if baseKey == "" {
+		return false
+	}
+	prefix := baseKey + "|"
+	discoveredMu.RLock()
+	defer discoveredMu.RUnlock()
+	if _, ok := crossProtoMistralTargets[baseKey]; ok {
+		return true
+	}
+	for k := range crossProtoMistralTargets {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func clearCrossProtoMistralTarget(fromFmt, model, fp string) {
 	baseKey := crossProtoTargetKey(fromFmt, model)
 	if baseKey == "" {
@@ -764,8 +783,12 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 			noteObservedResponseModel(req.Model, isMistral)
 		}
 		if !isMistral {
-			if srcFmt != "" && srcFmt != "openai" {
-				clearCrossProtoMistralTarget(srcFmt, req.Model, "")
+			if srcFmt != "" && srcFmt != "openai" && hasAnyCrossProtoMistralTarget(srcFmt, req.Model) {
+				if reqBody == nil {
+					reqBody = decodeInterceptBody(req.RawBody)
+				}
+				fp := extractCrossProtoFingerprintFromSourceBody(srcFmt, reqBody)
+				clearCrossProtoMistralTarget(srcFmt, req.Model, fp)
 			}
 			return emptyInterceptEnvelope, nil
 		}

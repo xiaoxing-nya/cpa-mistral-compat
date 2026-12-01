@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -1207,5 +1209,274 @@ func TestNormalizeToVibeUUID_AndFastMessagePathEdgeCases(t *testing.T) {
 	}
 	if msgs[2].(map[string]any)["content"] != "real answer" {
 		t.Fatalf("unexpected msg[2]: %#v", msgs[2])
+	}
+}
+
+func TestAudit_NonReasoningThinkingGuard_ImageBudgets_MetadataTypes_AndToolChoice(t *testing.T) {
+	// 1. Switching from a reasoning model to a non-reasoning model (codestral-latest, mistral-large-2512, voxtral-small-latest, ministral-8b-2512)
+	for _, nonReasonModel := range []string{"codestral-latest", "mistral-large-2512", "voxtral-small-latest", "ministral-8b-2512"} {
+		body := []byte(`{
+			"model": "` + nonReasonModel + `",
+			"reasoning_effort": "low",
+			"logprobs": true,
+			"top_logprobs": 3,
+			"messages": [
+				{"role": "user", "content": "1+1?"},
+				{
+					"role": "assistant",
+					"reasoning_content": "Let me calculate 1+1",
+					"content": [
+						{"type": "thinking", "closed": true, "thinking": [{"type": "text", "text": "prior thinking"}]},
+						{"type": "text", "text": "2"}
+					]
+				},
+				{"role": "user", "content": "Next"}
+			]
+		}`)
+		out, chg := TransformMistralChatRequest(body, nonReasonModel, DefaultConfig())
+		if !chg {
+			t.Fatalf("%s: expected transformation", nonReasonModel)
+		}
+		if bytes.Contains(out, []byte(`"thinking"`)) || bytes.Contains(out, []byte(`"reasoning_effort"`)) || bytes.Contains(out, []byte(`"logprobs"`)) || bytes.Contains(out, []byte(`"top_logprobs"`)) {
+			t.Fatalf("%s: leaked forbidden reasoning/logprobs fields: %s", nonReasonModel, out)
+		}
+	}
+
+	// 2. Placeholder reasoning "[reasoning unavailable]" from CPA Responses translator must NOT become a fake thinking block
+	respPlaceholder := []byte(`{
+		"model": "mistral-large-4",
+		"messages": [
+			{"role": "user", "content": "hi"},
+			{"role": "assistant", "content": "hello", "reasoning_content": "[reasoning unavailable]"},
+			{"role": "user", "content": "again"}
+		]
+	}`)
+	outPH, _ := TransformMistralChatRequest(respPlaceholder, "mistral-large-4", DefaultConfig())
+	if bytes.Contains(outPH, []byte(`"thinking"`)) || bytes.Contains(outPH, []byte(`reasoning unavailable`)) {
+		t.Fatalf("expected [reasoning unavailable] placeholder dropped, got: %s", outPH)
+	}
+
+	// 3. glm-5-latest restricted effort levels: medium/none stripped, low/high/max preserved
+	for _, eff := range []string{"none", "minimal", "medium", "xhigh", "auto"} {
+		in := []byte(`{"model":"glm-5-latest","reasoning_effort":"` + eff + `","messages":[{"role":"user","content":"hi"}]}`)
+		out, _ := TransformMistralChatRequest(in, "glm-5-latest", DefaultConfig())
+		if bytes.Contains(out, []byte(`"reasoning_effort"`)) {
+			t.Fatalf("glm-5-latest should strip unsupported effort %q: %s", eff, out)
+		}
+	}
+	for _, eff := range []string{"low", "high", "max"} {
+		in := []byte(`{"model":"glm-5-latest","reasoning_effort":"` + eff + `","messages":[{"role":"user","content":"hi"}]}`)
+		out, _ := TransformMistralChatRequest(in, "glm-5-latest", DefaultConfig())
+		if !bytes.Contains(out, []byte(`"reasoning_effort":"`+eff+`"`)) {
+			t.Fatalf("glm-5-latest should keep supported effort %q: %s", eff, out)
+		}
+	}
+
+	// 4. Image budget enforcement:
+	//    a) Text-only model (zai-glm-5-3, glm-5-latest, codestral-latest, voxtral-small-latest): all image_url -> [Image]
+	pngData := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	imgReq := []byte(`{
+		"model": "zai-glm-5-3",
+		"messages": [{
+			"role": "user",
+			"content": [
+				{"type": "text", "text": "look"},
+				{"type": "image_url", "image_url": {"url": "` + pngData + `"}}
+			]
+		}]
+	}`)
+	outNoVis, _ := TransformMistralChatRequest(imgReq, "zai-glm-5-3", DefaultConfig())
+	if bytes.Contains(outNoVis, []byte(`"image_url"`)) || !bytes.Contains(outNoVis, []byte(`"[Image]"`)) {
+		t.Fatalf("zai-glm-5-3 should replace image_url with [Image]: %s", outNoVis)
+	}
+
+	//    b) 8-image capped models (mistral-small-2603, zai-glm-5-3-flash): 10 images -> 2 oldest replaced, 8 newest kept
+	var tenParts []string
+	for i := 0; i < 10; i++ {
+		tenParts = append(tenParts, `{"type":"image_url","image_url":{"url":"data:image/png;base64,IMG`+strconv.Itoa(i)+`"}}`)
+	}
+	tenImgReq := []byte(`{"model":"mistral-small-2603","messages":[{"role":"user","content":[` + strings.Join(tenParts, ",") + `]}]}`)
+	outCap8, _ := TransformMistralChatRequest(tenImgReq, "mistral-small-2603", DefaultConfig())
+	if bytes.Count(outCap8, []byte(`"type":"image_url"`)) != 8 {
+		t.Fatalf("expected 8 images kept on mistral-small-2603, got %d: %s", bytes.Count(outCap8, []byte(`"type":"image_url"`)), outCap8)
+	}
+	if bytes.Contains(outCap8, []byte(`IMG0`)) || bytes.Contains(outCap8, []byte(`IMG1`)) || !bytes.Contains(outCap8, []byte(`IMG2`)) || !bytes.Contains(outCap8, []byte(`IMG9`)) {
+		t.Fatalf("expected oldest IMG0 & IMG1 replaced and IMG2..IMG9 kept: %s", outCap8)
+	}
+	outGLMFlash, _ := TransformMistralChatRequest(tenImgReq, "zai-glm-5-3-flash", DefaultConfig())
+	if bytes.Count(outGLMFlash, []byte(`"type":"image_url"`)) != 8 {
+		t.Fatalf("expected zai-glm-5-3-flash to allow 8 images, got %s", outGLMFlash)
+	}
+	outLarge4, _ := TransformMistralChatRequest(tenImgReq, "mistral-large-4", DefaultConfig())
+	if bytes.Count(outLarge4, []byte(`"type":"image_url"`)) != 10 {
+		t.Fatalf("expected mistral-large-4 to keep all 10 images, got %s", outLarge4)
+	}
+
+	// 5. Metadata non-string values scrubbed or stringified so Mistral never returns 422
+	cfg := DefaultConfig()
+	cfg.ExtraBody = map[string]any{
+		"metadata": map[string]any{
+			"call_source": "vibe_code",
+			"retry_count": 2,
+			"flag":        true,
+		},
+	}
+	metaIn := []byte(`{
+		"model": "mistral-large-4",
+		"metadata": {
+			"session_id": 12345,
+			"user_plan": {"nested": "bad"},
+			"call_type": ["bad_arr"]
+		},
+		"messages": [{"role": "user", "content": "hi"}]
+	}`)
+	outMeta, _ := TransformMistralChatRequestWithContext(metaIn, "mistral-large-4", cfg, RequestContext{SessionID: "550e8400-e29b-41d4-a716-446655440000"})
+	var parsedMetaRoot map[string]any
+	_ = json.Unmarshal(outMeta, &parsedMetaRoot)
+	metaMap := parsedMetaRoot["metadata"].(map[string]any)
+	for k, v := range metaMap {
+		if _, ok := v.(string); !ok {
+			t.Fatalf("metadata[%q] is %T (%v), Mistral requires string!", k, v, v)
+		}
+	}
+	if metaMap["retry_count"] != "2" || metaMap["flag"] != "true" {
+		t.Fatalf("expected scalar extra_body.metadata coerced to strings: %#v", metaMap)
+	}
+
+	// 6. Malformed & extra-field tool_choice objects sanitized or dropped; unicode escaped whitespace assistant dropped
+	tcIn := []byte(`{
+		"model": "mistral-large-4",
+		"tools": [{"type": "function", "function": {"name": "my_fn", "parameters": {"type": "object", "properties": {}}}}],
+		"tool_choice": {"type": "function", "function": {"name": "my_fn", "strict": true, "extra": 1}},
+		"messages": [
+			{"role": "user", "content": "hi"},
+			{"role": "assistant", "content": "\u0020\u000a\u0009"},
+			{"role": "user", "content": "go"}
+		]
+	}`)
+	outTC, _ := TransformMistralChatRequest(tcIn, "mistral-large-4", DefaultConfig())
+	var parsedTC map[string]any
+	_ = json.Unmarshal(outTC, &parsedTC)
+	tcFn := parsedTC["tool_choice"].(map[string]any)["function"].(map[string]any)
+	if len(tcFn) != 1 || tcFn["name"] != "my_fn" {
+		t.Fatalf("expected extra keys stripped from tool_choice.function: %#v", parsedTC["tool_choice"])
+	}
+	if len(parsedTC["messages"].([]any)) != 2 {
+		t.Fatalf("expected \\u0020 whitespace-only assistant dropped, got %#v", parsedTC["messages"])
+	}
+
+	tcBad := []byte(`{
+		"model": "mistral-large-4",
+		"tools": [{"type": "function", "function": {"name": "my_fn"}}],
+		"tool_choice": {"type": "function"},
+		"messages": [{"role": "user", "content": "hi"}]
+	}`)
+	outTCBad, _ := TransformMistralChatRequest(tcBad, "mistral-large-4", DefaultConfig())
+	if bytes.Contains(outTCBad, []byte(`"tool_choice"`)) {
+		t.Fatalf("expected malformed tool_choice without function.name dropped: %s", outTCBad)
+	}
+
+	// 7. Extra MIME types & reasoning_details coverage
+	mimeIn := []byte(`{
+		"model": "mistral-large-4",
+		"messages": [
+			{"role": "user", "content": [
+				{"type": "file", "file": {"filename": "sheet.xlsx", "file_data": "AAAA"}},
+				{"type": "file", "file": {"filename": "deck.pptx", "file_data": "BBBB"}},
+				{"type": "file", "file": {"filename": "doc.docx", "file_data": "CCCC"}},
+				{"type": "file", "file": {"filename": "data.csv", "file_data": "DDDD"}},
+				{"type": "file", "file": {"filename": "page.html", "file_data": "EEEE"}},
+				{"type": "file", "file": {"filename": "cfg.json", "file_data": "FFFF"}},
+				{"type": "file", "file": {"filename": "anim.gif", "file_data": "R0lGODlhAQABAAAAACw="}},
+				{"type": "file", "file": {"filename": "pic.webp", "file_data": "UklGRg=="}}
+			]},
+			{"role": "assistant", "content": "ok", "reasoning_details": [{"summary": "sum-thought"}]},
+			{"role": "user", "content": "next"}
+		]
+	}`)
+	outMIME, _ := TransformMistralChatRequest(mimeIn, "mistral-large-4", DefaultConfig())
+	if !bytes.Contains(outMIME, []byte(`sum-thought`)) || !bytes.Contains(outMIME, []byte(`spreadsheetml`)) || !bytes.Contains(outMIME, []byte(`image/gif`)) {
+		t.Fatalf("unexpected MIME / reasoning_details output: %s", outMIME)
+	}
+}
+
+func FuzzTransformMistralChatRequest(f *testing.F) {
+	f.Add([]byte(`{"model":"mistral-large-4","seed":1,"messages":[{"role":"user","content":"hi"}]}`), "mistral-large-4")
+	f.Add([]byte(`{"model":"codestral-latest","reasoning_effort":"high","messages":[{"role":"assistant","content":""},{"role":"user","content":"x"}]}`), "codestral-latest")
+	f.Add([]byte(`{"model":"zai-glm-5-3","tool_choice":{"type":"function"},"tools":[],"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}`), "zai-glm-5-3")
+	f.Add([]byte(`not-json`), "mistral-large-4")
+	cfg := DefaultConfig()
+	f.Fuzz(func(t *testing.T, body []byte, model string) {
+		out, chg := TransformMistralChatRequestWithContext(body, model, cfg, RequestContext{SessionID: "fuzz-sess"})
+		if chg {
+			var v any
+			if err := json.Unmarshal(out, &v); err != nil {
+				t.Fatalf("TransformMistralChatRequest produced invalid JSON: %v\nout=%s", err, out)
+			}
+		}
+	})
+}
+
+func FuzzTransformMistralResponse(f *testing.F) {
+	f.Add([]byte(`{"choices":[{"finish_reason":"model_length","response_error":"x","message":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"a"}]},{"type":"text","text":"b"}]}}]}`), false, true)
+	f.Add([]byte("data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"t\"}]}}]}\n\ndata: [DONE]\n"), true, false)
+	f.Fuzz(func(t *testing.T, body []byte, stream bool, allowTextOnly bool) {
+		_, _ = TransformMistralResponseScoped(body, stream, allowTextOnly)
+	})
+}
+
+func FuzzDecodeInterceptAndResponseFastPaths(f *testing.F) {
+	f.Add([]byte(`{"SourceFormat":"openai","ToFormat":"openai","Model":"gpt-5","Body":"eyJtIjoxfQ==","Metadata":{"selected_auth_id":"x"}}`))
+	f.Add([]byte(`{"Body":"eyJtIjoxfQ==","Model":"gpt-5"}`))
+	f.Add([]byte(`{"FromFormat":"openai","ToFormat":"claude","Model":"m","Stream":false,"OriginalRequest":"e30=","TranslatedRequest":"e30=","Body":"e30="}`))
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		_, _ = handleMethod("request.intercept_after", raw)
+		_, _ = handleMethod("response.normalize_before", raw)
+	})
+}
+
+func TestAudit_BudgetLevels_NestedExtraBodyArrays_AndFloatBudgets(t *testing.T) {
+	// 1. Exercise all convertBudgetToLevel tiers (-2, -1, 0, 256, 1024, 4096, 16384, 32768) + float JSON numbers
+	budgets := []struct {
+		raw       string
+		model     string
+		wantStrip bool
+	}{
+		{"-2", "mistral-large-4", false},     // invalid budget < -1 ignored
+		{"-1", "mistral-large-4", true},      // auto -> unsupported on mistral-large-4 -> stripped
+		{"0", "mistral-large-4", true},       // none -> unsupported on mistral-large-4 -> stripped
+		{"256", "mistral-large-4", true},     // minimal -> unsupported on mistral-large-4 -> stripped
+		{"1024.0", "mistral-large-4", false}, // float 1024 -> low -> supported on mistral-large-4 -> kept!
+		{"4096", "zai-glm-5-3", true},        // medium -> unsupported on zai-glm-5-3 -> stripped
+		{"16384", "zai-glm-5-3", false},      // high -> supported on zai-glm-5-3 -> kept
+		{"32768", "mistral-large-4", true},   // xhigh -> unsupported on mistral-large-4 -> stripped
+	}
+	for _, bc := range budgets {
+		in := []byte(`{"model":"` + bc.model + `","thinking":{"type":"enabled","budget_tokens":` + bc.raw + `}}`)
+		_, chg := StripUnsupportedSourceThinking(in, "claude", bc.model, bc.model)
+		if chg != bc.wantStrip {
+			t.Fatalf("budget=%s model=%s got stripped=%v, want %v", bc.raw, bc.model, chg, bc.wantStrip)
+		}
+	}
+
+	// 2. Nested extra_body arrays & objects with ${sessionId}
+	cfg := DefaultConfig()
+	cfg.EmulateVibeClient = false
+	cfg.ExtraBody = map[string]any{
+		"stop": []any{"END_${sessionId}", "STOP"},
+		"metadata": map[string]any{
+			"call_source": "vibe_code",
+			"attempt":     int64(3),
+			"ratio":       1.5,
+		},
+	}
+	out, chg := TransformMistralChatRequestWithContext(
+		[]byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
+		"mistral-large-4",
+		cfg,
+		RequestContext{SessionID: "s123"},
+	)
+	if !chg || !bytes.Contains(out, []byte(`"END_s123"`)) || !bytes.Contains(out, []byte(`"attempt":"3"`)) || !bytes.Contains(out, []byte(`"ratio":"1.5"`)) {
+		t.Fatalf("unexpected nested extra_body expansion: %s", out)
 	}
 }

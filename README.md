@@ -1,4 +1,4 @@
-# cpa-mistral-compat (v0.3.1)
+# cpa-mistral-compat (v0.3.2)
 
 CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容插件。
 
@@ -12,11 +12,11 @@ CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容�
    - 清除严格字段上的 `null`（`response_format`、`parallel_tool_calls`、`tool_choice`、`tools`、`service_tier`、`max_tokens`、`max_completion_tokens`），解决 `max_tokens`/`max_completion_tokens` 互斥；移除空 `tools: []` 及其孤立 `tool_choice`；仅保留 `stream_options.include_usage`。
 3. **请求侧角色、历史思考、工具 ID 与 Schema 格式转换**：
    - `role: "developer"` -> `role: "system"`，`input_text` / `output_text` -> `text`；
-   - 历史 `assistant` 消息中的 `reasoning_content` / `reasoning` / `reasoning_details` -> 转换为 Mistral 原生 `{"type":"thinking","closed":true,...}` 内容块回传；
+   - 历史 `assistant` 消息中的 `reasoning_content` / `reasoning` / `reasoning_details` -> 对推理模型转换为 Mistral 原生 `{"type":"thinking","closed":true,...}` 内容块回传（自动忽略 `[reasoning unavailable]` 占位符；切换到 `codestral` / `mistral-large-2512` / `ministral` / `voxtral` 等非推理模型时自动剥离历史 thinking 块防止 400 `code:3051`）；
    - `tool_call_id` 确定性哈希归一化为 9 位字母数字 `[A-Za-z0-9]{9}`；
    - 修正 `assistant.prefix` 约束；
    - 递归将 Gemini 工具参数及 `response_format.json_schema.schema` 中的全大写类型（`OBJECT`/`STRING` 等）及 `nullable` 规范化为标准 JSON Schema（同时清除 `strict: null`）；
-   - 将跨协议附件 `type: "file"` 转换为 Mistral 原生 `type: "document_url"` 或 `type: "image_url"`（含裸 base64 自动补 `data:<mime>;base64,`）。
+   - 将跨协议附件 `type: "file"` 转换为 Mistral 原生 `type: "document_url"` 或 `type: "image_url"`（含裸 base64 自动补 `data:<mime>;base64,`）；对齐官方 Vibe 的多模态预算保护：纯文本模型（`zai-glm-5*`/`glm-5*` 非 flash、`codestral*`、`voxtral*`）自动将历史/输入图片替换为 `[Image]`，8 图上限模型（`mistral-small*`、`mistral-medium*`、`magistral-*`、`mistral-vibe-*`、`mistral-large-2512`、`zai-glm-5-3-flash` 等）自动保留最近 8 张图片并将更早图片替换为提示文本。
 4. **基于选中凭证的精准隔离（不与其他渠道打架）**：
    - 通过 `host.auth.list` + `host.auth.models`（并发单飞互斥刷新）识别 Mistral 凭证的 `id` / `auth_index`，并在 `request.intercept_after` 校验宿主传入的 `selected_auth_id` / `selected_auth_index`（`before` 阶段保持 `omit_body_before: true` 零拷贝）。非 Mistral 凭证（如 `cline-pass` 等）的请求哪怕模型名或别名完全相同也会零改动直接放行。
 5. **不支持的推理档位自动使用上游默认值**：
@@ -36,10 +36,10 @@ CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容�
 |---|---|---|
 | `*deepseek*` | `none`、`low`、`high`、`xhigh`、`max` | 剥离 `reasoning_effort`（使用上游默认） |
 | `*glm-5?2*`（`zai-glm-5-2`、`glm-5-2`、`glm-5.2`） | `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` | 剥离 `reasoning_effort`（使用上游默认） |
-| `*glm-5?3*` / `*zai-glm*`（`zai-glm-5-3`、`zai-glm-5-3-flash`、`zai-glm-5`、`zai-glm-latest`） | `low`、`high`、`max` | 剥离 `reasoning_effort`（使用上游默认） |
+| `*glm-5?3*` / `*zai-glm*` / `*glm-5*`（`zai-glm-5-3`、`zai-glm-5-3-flash`、`zai-glm-5`、`zai-glm-latest`、`glm-5-latest`） | `low`、`high`、`max` | 剥离 `reasoning_effort`（使用上游默认） |
 | `mistral-large-4*`、`mistral-large-latest` | `low`、`medium`、`high` | 剥离 `reasoning_effort`（使用上游默认） |
 | `mistral-small-2603*`、`mistral-small-4*`、`mistral-small-latest`、`mistral-medium*`、`magistral-*`、`mistral-vibe-*` | `none`、`high` | 剥离 `reasoning_effort`（使用上游默认） |
-| `mistral-large*`（旧版 `2407`/`2411`/`2512`）、`codestral*`、`ministral*`、`mistral-code*` | *（不支持）* | 剥离 `reasoning_effort` |
+| `mistral-large*`（旧版 `2407`/`2411`/`2512`）、`codestral*`、`ministral*`、`mistral-code*`、`voxtral*` | *（不支持）* | 剥离 `reasoning_effort` |
 | 其他未知模型 | 原样透传 | 原样透传 |
 
 > **关于 CPA `model(effort)` 思考后缀：** CPA 宿主会在插件拦截与翻译之后执行 `ApplyRequestThinkingDoc` 解析 `model(medium)` 后缀；若对受限 Mistral 模型使用括号后缀语法，请在 CPA `config.yaml` 对应模型下同时声明 `thinking.levels`。
