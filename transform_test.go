@@ -240,7 +240,7 @@ func TestTransformMistralResponse_StreamAndNonStream(t *testing.T) {
 			}
 		}]
 	}`)
-	out, chg := TransformMistralResponse(nonStream, false)
+	out, chg := TransformMistralResponse(nonStream)
 	if !chg {
 		t.Fatal("expected non-stream response to change")
 	}
@@ -256,7 +256,7 @@ func TestTransformMistralResponse_StreamAndNonStream(t *testing.T) {
 	}
 
 	sseThinkOnly := []byte("data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"thinking chunk\"}]}]},\"finish_reason\":null}]}\n\n")
-	outSSE, chgSSE := TransformMistralResponse(sseThinkOnly, true)
+	outSSE, chgSSE := TransformMistralResponse(sseThinkOnly)
 	if !chgSSE || !bytes.HasPrefix(outSSE, []byte("data: ")) {
 		t.Fatalf("unexpected SSE output: %s", outSSE)
 	}
@@ -405,7 +405,7 @@ func TestTransformMistralResponse_PreservesUnknownMultimodalParts(t *testing.T) 
 			}
 		}]
 	}`)
-	out, changed := TransformMistralResponse(nonMistral, false)
+	out, changed := TransformMistralResponse(nonMistral)
 	if changed {
 		t.Fatalf("expected non-Mistral multimodal response to stay untouched, got: %s", out)
 	}
@@ -646,7 +646,7 @@ func TestStripUnsupportedSourceThinking_GeminiSnakeCaseAndClaudeMixedEffort(t *t
 
 func TestTransformMistralResponse_PrettyPrintedMultilineJSON(t *testing.T) {
 	raw := []byte("{\n  \"id\": \"1\",\n  \"choices\": [\n    {\n      \"index\": 0,\n      \"finish_reason\": \"stop\",\n      \"message\": {\n        \"role\": \"assistant\",\n        \"content\":\n        [\n          {\"type\": \"thinking\", \"thinking\": [{\"type\": \"text\", \"text\": \"step\"}]},\n          {\"type\": \"text\", \"text\": \"done\"}\n        ]\n      }\n    }\n  ]\n}")
-	out, chg := TransformMistralResponse(raw, false)
+	out, chg := TransformMistralResponse(raw)
 	if !chg {
 		t.Fatalf("expected multiline pretty-printed content array to be transformed")
 	}
@@ -807,7 +807,7 @@ func TestTransformMistralChatRequest_BareBase64InFilePartGetsDataURLPrefix(t *te
 
 func TestTransformMistralResponse_ToolCallsThinkingOnlySetsNullContent(t *testing.T) {
 	raw := []byte(`{"id":"1","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"call12345","type":"function","function":{"name":"ping","arguments":"{}"}}],"content":[{"type":"thinking","thinking":[{"type":"text","text":"need tool"}],"closed":true}]}}]}`)
-	out, chg := TransformMistralResponse(raw, false)
+	out, chg := TransformMistralResponse(raw)
 	if !chg {
 		t.Fatal("expected rewrite")
 	}
@@ -828,7 +828,7 @@ func TestTransformMistralResponse_ToolCallsThinkingOnlySetsNullContent(t *testin
 func TestTransformMistralResponse_StripsResponseErrorAndNoHTMLEscape(t *testing.T) {
 	// 1. Plain-string content chunk carrying non-standard Mistral response_error
 	plainWithErr := []byte(`data: {"id":"1","choices":[{"index":0,"delta":{"content":"a<b && c>d"},"finish_reason":"stop","response_error":{"format_error":null,"extra_tags":[]}}]}`)
-	out, chg := TransformMistralResponse(plainWithErr, true)
+	out, chg := TransformMistralResponse(plainWithErr)
 	if !chg {
 		t.Fatal("expected response_error to be stripped")
 	}
@@ -840,7 +840,7 @@ func TestTransformMistralResponse_StripsResponseErrorAndNoHTMLEscape(t *testing.
 	}
 	// 2. HTML characters in both response and request outputs must NOT be escaped to < / > / &
 	arrWithHTML := []byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"x<y && y>z"}]},{"type":"text","text":"a<b & c>d"}]}}]}`)
-	out2, chg2 := TransformMistralResponse(arrWithHTML, false)
+	out2, chg2 := TransformMistralResponse(arrWithHTML)
 	if !chg2 {
 		t.Fatal("expected rewrite")
 	}
@@ -1421,7 +1421,7 @@ func FuzzTransformMistralResponse(f *testing.F) {
 	f.Add([]byte(`{"choices":[{"finish_reason":"model_length","response_error":"x","message":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"a"}]},{"type":"text","text":"b"}]}}]}`), false, true)
 	f.Add([]byte("data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"t\"}]}}]}\n\ndata: [DONE]\n"), true, false)
 	f.Fuzz(func(t *testing.T, body []byte, stream bool, allowTextOnly bool) {
-		_, _ = TransformMistralResponseScoped(body, stream, allowTextOnly)
+		_, _ = TransformMistralResponseScoped(body, allowTextOnly)
 	})
 }
 
@@ -1639,5 +1639,106 @@ func TestAudit2_SchemaFidelityServiceTierExtraBodyAndMetadata(t *testing.T) {
 		if len(root.Messages) != 2 {
 			t.Fatalf("whitespace-only assistant (%s) was not dropped: %s", ws, out)
 		}
+	}
+}
+
+func TestAudit3_UnifiedModelProfilesEmptyFileAndSSELineScan(t *testing.T) {
+	// 1. Verify unified modelCapabilities table preserves exact effort / vision / maxImages behavior across all model families.
+	cases := []struct {
+		model       string
+		nonReason   bool
+		nonVision   bool
+		maxImages   int
+		allowMedium bool
+		allowHigh   bool
+	}{
+		{"deepseek-v4-1-flash-1017", false, false, -1, false, true},
+		{"zai-glm-5-3-flash", false, false, 8, false, true},
+		{"zai-glm-5-2", false, true, 0, true, true},
+		{"zai-glm-5-3", false, true, 0, false, true},
+		{"glm-5-latest", false, true, 0, false, true},
+		{"mistral-large-4", false, false, -1, true, true},
+		{"mistral-large-latest", false, false, -1, true, true},
+		{"mistral-large-2407", true, false, 8, false, false},
+		{"mistral-large-2512", true, false, 8, false, false},
+		{"mistral-large-3", true, false, -1, false, false},
+		{"mistral-small-2603", false, false, 8, false, true},
+		{"mistral-small-4", false, false, 8, false, true},
+		{"mistral-small-latest", false, false, 8, false, true},
+		{"mistral-small-2503", false, false, 8, true, true}, // unrestricted effort pass-through, 8-image cap
+		{"mistral-medium-latest", false, false, 8, false, true},
+		{"magistral-medium-latest", false, false, 8, false, true},
+		{"mistral-vibe-cli-latest", false, false, 8, false, true},
+		{"pixtral-large-latest", false, false, 8, true, true}, // unrestricted effort pass-through, 8-image cap
+		{"codestral-latest", true, true, 0, false, false},
+		{"ministral-8b-latest", true, false, -1, false, false},
+		{"mistral-code-latest", true, true, 0, false, false},
+		{"voxtral-mini-latest", true, true, 0, false, false},
+		{"unknown-future-model", false, false, -1, true, true},
+	}
+	for _, tc := range cases {
+		if got := isKnownNonReasoningModel(tc.model); got != tc.nonReason {
+			t.Errorf("%s nonReason=%v, want %v", tc.model, got, tc.nonReason)
+		}
+		if got := isKnownNonVisionModel(tc.model); got != tc.nonVision {
+			t.Errorf("%s nonVision=%v, want %v", tc.model, got, tc.nonVision)
+		}
+		if got := maxAllowedImagesForModel(tc.model); got != tc.maxImages {
+			t.Errorf("%s maxImages=%d, want %d", tc.model, got, tc.maxImages)
+		}
+		if got := isReasoningEffortSupported(tc.model, "medium"); got != tc.allowMedium {
+			t.Errorf("%s allowMedium=%v, want %v", tc.model, got, tc.allowMedium)
+		}
+		if got := isReasoningEffortSupported(tc.model, "high"); got != tc.allowHigh {
+			t.Errorf("%s allowHigh=%v, want %v", tc.model, got, tc.allowHigh)
+		}
+	}
+
+	// 2. Empty file parts downgrade to text placeholders (never left as type:"file"); .tif recognized as image.
+	cfg := DefaultConfig()
+	cfg.EmulateVibeClient = false
+	cfg.ExtraBody = nil
+	bodyFiles := []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":[
+		{"type":"file","file":{"filename":"empty.pdf"}},
+		{"type":"file","file":{}},
+		{"type":"file","file":{"filename":"scan.tif","file_url":"https://example.com/scan.tif"}}
+	]}]}`)
+	outFiles, chgFiles := TransformMistralChatRequest(bodyFiles, "mistral-large-4", cfg)
+	if !chgFiles {
+		t.Fatal("expected file parts transformed")
+	}
+	if bytes.Contains(outFiles, []byte(`"type":"file"`)) {
+		t.Fatalf("empty file part remained type:file: %s", outFiles)
+	}
+	if !bytes.Contains(outFiles, []byte(`"[File: empty.pdf]"`)) || !bytes.Contains(outFiles, []byte(`"[File]"`)) {
+		t.Fatalf("missing expected empty file placeholders: %s", outFiles)
+	}
+	if !bytes.Contains(outFiles, []byte(`"type":"image_url"`)) || !bytes.Contains(outFiles, []byte(`https://example.com/scan.tif`)) {
+		t.Fatalf("expected .tif file recognized as image_url: %s", outFiles)
+	}
+
+	// 3. SSE line scanner preserves CRLF, comments, unchanged events, and [DONE] without bytes.Split.
+	sseMixed := []byte(": keepalive\r\n" +
+		"data: {\"choices\":[{\"delta\":{\"content\":\"plain\"}}]}\r\n" +
+		"data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"step\"}]},{\"type\":\"text\",\"text\":\"ans\"}]},\"finish_reason\":\"model_length\"}]}\r\n" +
+		"data: [DONE]\r\n")
+	outSSE, chgSSE := TransformMistralResponse(sseMixed)
+	if !chgSSE {
+		t.Fatal("expected SSE transformation")
+	}
+	if !bytes.HasPrefix(outSSE, []byte(": keepalive\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"plain\"}}]}\r\n")) {
+		t.Fatalf("unchanged SSE prefix altered: %q", outSSE)
+	}
+	if !bytes.Contains(outSSE, []byte(`"reasoning_content":"step"`)) || !bytes.Contains(outSSE, []byte(`"finish_reason":"length"`)) {
+		t.Fatalf("changed SSE line missing expected fields: %q", outSSE)
+	}
+	if !bytes.HasSuffix(outSSE, []byte("\r\ndata: [DONE]\r\n")) {
+		t.Fatalf("SSE CRLF/DONE suffix altered: %q", outSSE)
+	}
+	// Unchanged SSE with text-only array when allowTextOnlyFlatten=false returns exact original slice.
+	sseNoChange := []byte("data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"keep\"}]}}]}\n")
+	outNoChg, chgNo := TransformMistralResponseScoped(sseNoChange, false)
+	if chgNo || !bytes.Equal(outNoChg, sseNoChange) {
+		t.Fatalf("expected untouched SSE, got chg=%v out=%q", chgNo, outNoChg)
 	}
 }

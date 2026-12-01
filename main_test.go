@@ -16,19 +16,26 @@ func resetPluginStateForTest() {
 	configGen.Add(1)
 	activeCfg.Store(&defCfg)
 
-	discoveredMu.Lock()
+	credMu.Lock()
 	mistralCredIDs = map[string]bool{}
 	knownCredIDs = map[string]bool{}
 	unknownCredCache = map[string]time.Time{}
+	lastDiscovery = time.Now()
+	discoveryBackoffUntil = time.Time{}
+	credMu.Unlock()
+
+	respModelMu.Lock()
 	mistralResponseModels = map[string]bool{}
 	nonMistralResponseModels = map[string]bool{}
 	observedMistralRespModels = map[string]bool{}
 	observedNonMistralRespModels = map[string]bool{}
+	invalidateRespScopeCache()
+	respModelMu.Unlock()
+
+	crossProtoMu.Lock()
 	crossProtoMistralTargets = map[string][]crossProtoTargetInfo{}
 	crossProtoBaseCount = map[string]int{}
-	lastDiscovery = time.Now()
-	discoveryBackoffUntil = time.Time{}
-	discoveredMu.Unlock()
+	crossProtoMu.Unlock()
 }
 
 func callPluginMethodForTest(t *testing.T, method string, req any) envelope {
@@ -57,14 +64,14 @@ func callPluginMethodForTest(t *testing.T, method string, req any) envelope {
 
 func TestRequestInterceptAfter_CredentialIsolationAndAliasNormalization(t *testing.T) {
 	resetPluginStateForTest()
-	discoveredMu.Lock()
+	credMu.Lock()
 	mistralCredIDs["openai-compatibility:mistral:aaa"] = true
 	mistralCredIDs["idx-mistral"] = true
 	knownCredIDs["openai-compatibility:mistral:aaa"] = true
 	knownCredIDs["idx-mistral"] = true
 	knownCredIDs["openai-compatibility:cline-pass:bbb"] = true
 	knownCredIDs["idx-cline"] = true
-	discoveredMu.Unlock()
+	credMu.Unlock()
 
 	// 1. Check registration disables OmitBodyAfter so intercept_after receives Body.
 	regEnv := callPluginMethodForTest(t, "plugin.register", nil)
@@ -205,14 +212,13 @@ func TestRefreshCredentials_HotReloadsUnseenAuthID(t *testing.T) {
 	origCaller := hostAPICaller
 	defer func() { hostAPICaller = origCaller }()
 
-	callCount := 0
+	var modelsCallCount atomic.Int32
 	hostAPICaller = func(method string, payload []byte) ([]byte, bool) {
-		callCount++
 		switch method {
 		case "host.auth.list":
 			return []byte(`{"files":[]}`), true
 		case "host.auth.models":
-			if callCount <= 2 {
+			if modelsCallCount.Add(1) == 1 {
 				return []byte(`{"credentials":[{"id":"openai-compatibility:cline-pass:bbb","auth_index":"idx-cline","provider":"openai-compatible-cline-pass","models":["glm-5.3"]}]}`), true
 			}
 			// Hot-added Mistral credential appears on second refresh.
@@ -263,9 +269,9 @@ func TestRefreshCredentials_HotReloadsUnseenAuthID(t *testing.T) {
 
 func TestRefreshCredentials_ConcurrentSingleFlight(t *testing.T) {
 	resetPluginStateForTest()
-	discoveredMu.Lock()
+	credMu.Lock()
 	lastDiscovery = time.Time{} // force stale
-	discoveredMu.Unlock()
+	credMu.Unlock()
 
 	origCaller := hostAPICaller
 	defer func() { hostAPICaller = origCaller }()
@@ -519,10 +525,10 @@ func TestResponseNormalizeBefore_ModelScopingAndTextArrayProtection(t *testing.T
 	}
 
 	// 3. Unknown/alias model on a confirmed Mistral credential with text-only content array MUST be flattened.
-	discoveredMu.Lock()
+	credMu.Lock()
 	mistralCredIDs["openai-compatibility:mistral:aaa"] = true
 	knownCredIDs["openai-compatibility:mistral:aaa"] = true
-	discoveredMu.Unlock()
+	credMu.Unlock()
 	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
 		"SourceFormat":   "openai",
 		"ToFormat":       "openai",
@@ -594,11 +600,11 @@ func TestPluginReconfigure_EmptyPayloadResetsToDefaults(t *testing.T) {
 func TestRequestInterceptAfter_DefaultExtraBodyAndSessionIDPropagation(t *testing.T) {
 	resetPluginStateForTest()
 	t.Cleanup(resetPluginStateForTest)
-	discoveredMu.Lock()
+	credMu.Lock()
 	mistralCredIDs["openai-compatibility:mistral:aaa"] = true
 	knownCredIDs["openai-compatibility:mistral:aaa"] = true
 	knownCredIDs["openai-compatibility:cline-pass:bbb"] = true
-	discoveredMu.Unlock()
+	credMu.Unlock()
 
 	// 1. Same-protocol OpenAI request with CPA canonical_session_id -> injects metadata.call_source & prompt_cache_key.
 	openAIEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
@@ -786,11 +792,11 @@ func TestPluginReconfigure_ExtraBodyCustomDisableAndInvalid(t *testing.T) {
 func TestRequestInterceptAfter_VibeUserAgentEmulationAndBilingualConfigFields(t *testing.T) {
 	resetPluginStateForTest()
 	t.Cleanup(resetPluginStateForTest)
-	discoveredMu.Lock()
+	credMu.Lock()
 	mistralCredIDs["openai-compatibility:mistral:aaa"] = true
 	knownCredIDs["openai-compatibility:mistral:aaa"] = true
 	knownCredIDs["openai-compatibility:cline-pass:bbb"] = true
-	discoveredMu.Unlock()
+	credMu.Unlock()
 
 	// 1. Every registered ConfigField must include clear bilingual (Chinese + English) descriptions.
 	regEnv := callPluginMethodForTest(t, "plugin.register", nil)
@@ -917,11 +923,11 @@ func TestRequestInterceptAfter_VibeUserAgentEmulationAndBilingualConfigFields(t 
 func TestRequestInterceptAfter_CleanXAffinityUUIDAndConcurrentCrossProtoIsolation(t *testing.T) {
 	resetPluginStateForTest()
 	t.Cleanup(resetPluginStateForTest)
-	discoveredMu.Lock()
+	credMu.Lock()
 	mistralCredIDs["openai-compatibility:mistral:aaa"] = true
 	knownCredIDs["openai-compatibility:mistral:aaa"] = true
 	knownCredIDs["openai-compatibility:cline-pass:bbb"] = true
-	discoveredMu.Unlock()
+	credMu.Unlock()
 
 	// 1. Forked session: X-Affinity uses root/parent_session_id UUID while body session_id uses child UUID (matching official Vibe).
 	forkEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
@@ -1023,11 +1029,11 @@ func TestRequestInterceptAfter_CleanXAffinityUUIDAndConcurrentCrossProtoIsolatio
 func TestAudit_CrossProtoSystemFingerprintAndNonMistralIsolation(t *testing.T) {
 	resetPluginStateForTest()
 	t.Cleanup(resetPluginStateForTest)
-	discoveredMu.Lock()
+	credMu.Lock()
 	mistralCredIDs["openai-compatibility:mistral:aaa"] = true
 	knownCredIDs["openai-compatibility:mistral:aaa"] = true
 	knownCredIDs["openai-compatibility:other:bbb"] = true
-	discoveredMu.Unlock()
+	credMu.Unlock()
 
 	// 1. Two concurrent Claude sessions with IDENTICAL first user text ("继续")
 	//    but DIFFERENT system prompts -> must stay strictly isolated!
@@ -1195,9 +1201,9 @@ func TestHandleMethod_LifecycleFallbackAndEdgeBranches(t *testing.T) {
 		}
 	}
 
-	calls := 0
+	var calls atomic.Int32
 	hostAPICaller = func(method string, payload []byte) ([]byte, bool) {
-		calls++
+		calls.Add(1)
 		if method == "host.auth.list" {
 			return []byte(`{"files":[{"id":"m-cred","auth_index":"idx-1","provider":"my-prov","base_url":"https://api.mistral.ai/v1"}]}`), true
 		}
@@ -1209,8 +1215,8 @@ func TestHandleMethod_LifecycleFallbackAndEdgeBranches(t *testing.T) {
 	_ = callPluginMethodForTest(t, "request.intercept_before", map[string]any{
 		"host_callback_id": "cb-1",
 	})
-	if calls == 0 || !isMistralCredential("", "idx-1") {
-		t.Fatalf("expected intercept_before to discover credential idx-1, calls=%d", calls)
+	if calls.Load() == 0 || !isMistralCredential("", "idx-1") {
+		t.Fatalf("expected intercept_before to discover credential idx-1, calls=%d", calls.Load())
 	}
 
 	legEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
@@ -1276,11 +1282,11 @@ func TestHandleMethod_LifecycleFallbackAndEdgeBranches(t *testing.T) {
 func TestAudit2_CrossProtoIsolationAliasAndGeminiFingerprint(t *testing.T) {
 	resetPluginStateForTest()
 	t.Cleanup(resetPluginStateForTest)
-	discoveredMu.Lock()
+	credMu.Lock()
 	mistralCredIDs["m"] = true
 	knownCredIDs["m"] = true
 	knownCredIDs["n"] = true
-	discoveredMu.Unlock()
+	credMu.Unlock()
 
 	const aSID = "11111111-1111-4111-8111-111111111111"
 	const bSID = "22222222-2222-4222-8222-222222222222"
@@ -1423,10 +1429,10 @@ func TestAudit2_CrossProtoIsolationAliasAndGeminiFingerprint(t *testing.T) {
 
 	// 7. Capacity pressure (> 512 distinct entries) keeps in-flight A intact instead of wiping table.
 	resetPluginStateForTest()
-	discoveredMu.Lock()
+	credMu.Lock()
 	mistralCredIDs["m"] = true
 	knownCredIDs["m"] = true
-	discoveredMu.Unlock()
+	credMu.Unlock()
 	inFlightA := []byte(`{"messages":[{"role":"user","content":"first in flight"}]}`)
 	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
 		"SourceFormat": "claude", "ToFormat": "openai", "Model": "shared", "RequestedModel": "shared",
@@ -1473,9 +1479,9 @@ func TestAudit2_ResponseScopingIsolationAndDiscoveryHardening(t *testing.T) {
 	}
 
 	// 2. Confirmed non-Mistral-only model overrides Mistral model-name pattern AND gates model_length/response_error.
-	discoveredMu.Lock()
+	credMu.Lock()
 	knownCredIDs["other"] = true
-	discoveredMu.Unlock()
+	credMu.Unlock()
 	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
 		"SourceFormat": "openai", "ToFormat": "openai", "Model": "mistral-large-4",
 		"Body":     []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
@@ -1497,11 +1503,11 @@ func TestAudit2_ResponseScopingIsolationAndDiscoveryHardening(t *testing.T) {
 
 	// 3. Unrelated discovery refresh must NOT erase observed non-Mistral response scoping.
 	resetPluginStateForTest()
-	discoveredMu.Lock()
+	credMu.Lock()
 	mistralCredIDs["m"] = true
 	knownCredIDs["m"] = true
 	knownCredIDs["n"] = true
-	discoveredMu.Unlock()
+	credMu.Unlock()
 	hostAPICaller = func(method string, payload []byte) ([]byte, bool) {
 		if method == "host.auth.list" {
 			return []byte(`{"files":[{"id":"m","provider":"mistral"},{"id":"n","provider":"other"}]}`), true
@@ -1513,9 +1519,9 @@ func TestAudit2_ResponseScopingIsolationAndDiscoveryHardening(t *testing.T) {
 		"Body":     []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
 		"Metadata": map[string]any{"selected_auth_id": "n"},
 	})
-	discoveredMu.Lock()
+	credMu.Lock()
 	lastDiscovery = time.Time{}
-	discoveredMu.Unlock()
+	credMu.Unlock()
 	_ = callPluginMethodForTest(t, "request.intercept_before", map[string]any{"host_callback_id": "cb-refresh"})
 	respEnv := callPluginMethodForTest(t, "response.normalize_before", map[string]any{
 		"FromFormat": "openai", "ToFormat": "openai", "Model": "shared",
@@ -1529,9 +1535,9 @@ func TestAudit2_ResponseScopingIsolationAndDiscoveryHardening(t *testing.T) {
 
 	// 4. Partial discovery failure: host.auth.list succeeds while host.auth.models fails -> keeps list classification + coalesces bursts.
 	resetPluginStateForTest()
-	discoveredMu.Lock()
+	credMu.Lock()
 	lastDiscovery = time.Time{}
-	discoveredMu.Unlock()
+	credMu.Unlock()
 	var listCount, modelsCount atomic.Int32
 	hostAPICaller = func(method string, payload []byte) ([]byte, bool) {
 		if method == "host.auth.list" {
@@ -1610,5 +1616,172 @@ func TestAudit2_ResponseScopingIsolationAndDiscoveryHardening(t *testing.T) {
 	}
 	if isMistralCredential("custom-id", "") {
 		t.Fatal("stale refresh published removed custom provider as Mistral after reconfigure")
+	}
+}
+
+func TestAudit3_SingleEntryConsumeParallelRefreshAndGuards(t *testing.T) {
+	resetPluginStateForTest()
+	origCaller := hostAPICaller
+	t.Cleanup(func() {
+		hostAPICaller = origCaller
+		resetPluginStateForTest()
+	})
+
+	credMu.Lock()
+	mistralCredIDs["m"] = true
+	knownCredIDs["m"] = true
+	credMu.Unlock()
+
+	const sidA = "11111111-1111-4111-8111-111111111111"
+	const sidB = "22222222-2222-4222-8222-222222222222"
+
+	// 1. Single-entry cross-proto mark consumed by A -> subsequent distinct session B with identical prompt
+	//    within < 5s MUST replace consumed A and receive B's session ID (never stale A).
+	sameClaude := []byte(`{"system":"sys","messages":[{"role":"user","content":"same prompt"}]}`)
+	sameOpenAI := []byte(`{"messages":[{"role":"system","content":"sys"},{"role":"user","content":"same prompt"}]}`)
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "RequestedModel": "mistral-large-4",
+		"Headers": map[string][]string{"Session-Id": {sidA}}, "Body": sameClaude,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	envA1 := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "Body": sameOpenAI,
+	})
+	var prA1 payloadResp
+	_ = json.Unmarshal(envA1.Result, &prA1)
+	var outA1 map[string]any
+	_ = json.Unmarshal(prA1.Body, &outA1)
+	if outA1["prompt_cache_key"] != sidA {
+		t.Fatalf("expected sidA on first normalize, got %v", outA1["prompt_cache_key"])
+	}
+	// Paired second normalize for same single request (e.g. another plugin mutated body) still succeeds with sidA.
+	envA2 := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "Body": sameOpenAI,
+	})
+	var prA2 payloadResp
+	_ = json.Unmarshal(envA2.Result, &prA2)
+	var outA2 map[string]any
+	_ = json.Unmarshal(prA2.Body, &outA2)
+	if outA2["prompt_cache_key"] != sidA {
+		t.Fatalf("expected paired second normalize to retain sidA, got %v", outA2["prompt_cache_key"])
+	}
+	// Now B arrives immediately with the exact same prompt: consumed A must be evicted so B gets sidB.
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "RequestedModel": "mistral-large-4",
+		"Headers": map[string][]string{"Session-Id": {sidB}}, "Body": sameClaude,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	envB := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "Body": sameOpenAI,
+	})
+	var prB payloadResp
+	_ = json.Unmarshal(envB.Result, &prB)
+	var outB map[string]any
+	_ = json.Unmarshal(prB.Body, &outB)
+	if outB["prompt_cache_key"] != sidB {
+		t.Fatalf("consumed single-entry A leaked into subsequent session B: got %v, want %s", outB["prompt_cache_key"], sidB)
+	}
+
+	// 2. Empty SourceFormat must NOT destructively rewrite non-OpenAI payloads (Claude/Gemini/Responses).
+	for name, nonOpenAI := range map[string][]byte{
+		"claude":    []byte(`{"model":"mistral-large-4","system":"keep","messages":[{"role":"user","content":"hi"}]}`),
+		"gemini":    []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+		"responses": []byte(`{"model":"mistral-large-4","input":"hi"}`),
+	} {
+		env := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+			"SourceFormat": "", "ToFormat": "openai", "Model": "mistral-large-4",
+			"Body": nonOpenAI, "Metadata": map[string]any{"selected_auth_id": "m"},
+		})
+		var ir requestInterceptResp
+		_ = json.Unmarshal(env.Result, &ir)
+		if len(ir.Body) != 0 {
+			t.Fatalf("empty SourceFormat mutated non-OpenAI %s payload: %s", name, ir.Body)
+		}
+	}
+
+	// 3. Parallel host.auth.list + host.auth.models execution inside refreshCredentials.
+	resetPluginStateForTest()
+	credMu.Lock()
+	lastDiscovery = time.Time{}
+	credMu.Unlock()
+	var inFlight, maxConcurrent atomic.Int32
+	listReady := make(chan struct{})
+	modelsReady := make(chan struct{})
+	hostAPICaller = func(method string, payload []byte) ([]byte, bool) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxConcurrent.Load()
+			if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+		if method == "host.auth.list" {
+			close(listReady)
+			select {
+			case <-modelsReady:
+			case <-time.After(200 * time.Millisecond):
+			}
+			return []byte(`{"files":[{"id":"par-m","provider":"mistral"}]}`), true
+		}
+		close(modelsReady)
+		select {
+		case <-listReady:
+		case <-time.After(200 * time.Millisecond):
+		}
+		return []byte(`{"credentials":[{"id":"par-m","provider":"mistral","models":["par-model"]}]}`), true
+	}
+	refreshCredentials("cb-par", "par-m", "", getConfig())
+	if maxConcurrent.Load() < 2 {
+		t.Fatalf("expected host.auth.list and host.auth.models to run concurrently, maxConcurrent=%d", maxConcurrent.Load())
+	}
+	if !isMistralCredential("par-m", "") {
+		t.Fatal("parallel refresh did not record par-m")
+	}
+
+	// 4. respScopeCache invalidates cleanly on observation & reconfigure.
+	if sc := resolveResponseNormalizationScope("custom-cache-model", getConfig()); sc != responseScopeThinkingOnly {
+		t.Fatalf("expected ThinkingOnly for unobserved model, got %v", sc)
+	}
+	// Cached hit
+	if sc := resolveResponseNormalizationScope("custom-cache-model", getConfig()); sc != responseScopeThinkingOnly {
+		t.Fatalf("expected cached ThinkingOnly, got %v", sc)
+	}
+	noteObservedResponseModel("custom-cache-model", false)
+	if sc := resolveResponseNormalizationScope("custom-cache-model", getConfig()); sc != responseScopeNone {
+		t.Fatalf("expected scope invalidated to None after non-Mistral observation, got %v", sc)
+	}
+
+	// 5. max_request_bytes validation and clamping + buildRegistration defaults parity.
+	if err := updateConfigFromYAML([]byte("max_request_bytes: 0\n")); err == nil {
+		t.Fatal("expected error for non-positive max_request_bytes")
+	}
+	if err := updateConfigFromYAML([]byte("max_request_bytes: 1048576\n")); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := getConfig().MaxRequestBytes; got != 1048576 {
+		t.Fatalf("MaxRequestBytes = %d, want 1048576", got)
+	}
+	if err := updateConfigFromYAML([]byte("max_request_bytes: 999999999999\n")); err != nil {
+		t.Fatalf("unexpected error for large max_request_bytes: %v", err)
+	}
+	if got := getConfig().MaxRequestBytes; got != hardMaxRequestBytes {
+		t.Fatalf("expected clamped hardMaxRequestBytes (%d), got %d", hardMaxRequestBytes, got)
+	}
+
+	regBytes, err := buildRegistration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reg registrationResponse
+	_ = json.Unmarshal(regBytes, &reg)
+	defCfg := DefaultConfig()
+	for _, f := range reg.Metadata.ConfigFields {
+		if f.Name == "normalize_tool_call_ids" && f.Default != defCfg.NormalizeToolCallIDs {
+			t.Fatalf("normalize_tool_call_ids default mismatch: %v", f.Default)
+		}
+		if f.Name == "convert_thinking_history" && f.Default != defCfg.ConvertThinkingHistory {
+			t.Fatalf("convert_thinking_history default mismatch: %v", f.Default)
+		}
 	}
 }

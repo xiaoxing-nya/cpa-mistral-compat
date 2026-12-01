@@ -20,7 +20,7 @@ CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容�
 4. **基于选中凭证的精准隔离（不与其他渠道打架）**：
    - 通过 `host.auth.list` + `host.auth.models`（并发单飞互斥刷新）识别 Mistral 凭证的 `id` / `auth_index`，并在 `request.intercept_after` 校验宿主传入的 `selected_auth_id` / `selected_auth_index`（`before` 阶段保持 `omit_body_before: true` 零拷贝）。非 Mistral 凭证（如 `cline-pass` 等）的请求哪怕模型名或别名完全相同也会零改动直接放行。
 5. **不支持的推理档位自动使用上游默认值**：
-   - 对已知受限模型，仅删除其不支持的 `reasoning_effort`（包含不应直接发往 Mistral 的 `auto`）与非推理模型的 `prompt_mode`，让上游按模型默认档位推理；受支持的值与未知模型的值原样保留，绝不映射成其他档位。
+   - 对已知受限模型，仅删除其不支持的 `reasoning_effort`（包含不应直接发往 Mistral 的 `auto`）与非推理模型的 `prompt_mode`，让上游按模型默认档位推理；当请求同时携带 `reasoning_effort` 与 `prompt_mode` 时按 Mistral 协议互斥规则移除 `prompt_mode`（未知模型仅传 `reasoning_effort` 或仅传 `prompt_mode` 时原样保留，绝不映射成其他档位）。
 6. **官方 Mistral Vibe 客户端行为模拟（`emulate_vibe_client` / `vibe_version`）与默认额外请求体（`extra_body`）**：
    - **官方 `User-Agent` 伪装**：在 `request.intercept_after` 命中 Mistral 凭证（含同协议与跨协议）时，自动将出站 `User-Agent` 设为 `mistral-client-python/Mistral-Vibe/<vibe_version>`（默认 `3.1.5`；真实官方 Vibe 客户端 UA 原样保留，CPA 渠道 `headers.User-Agent` 仍可覆写）；
    - **完整官方 `metadata` 画像与泄露清洗**：自动补全 `call_source: "vibe_code"`、`host_kind: "local"`、`agent_entrypoint: "cli"`、`client_name: "vibe_rs"`、`agent_version`/`client_version`/`version`、`os`/`arch`/`os_version`、`session_id`、`parent_session_id`（分叉会话时）；按对话末尾角色动态判定 `call_type`（用户提问首轮 `main_call`，工具续轮 `secondary_call`）并按当前用户轮次生成稳定 `message_id` UUID；自动清理非 Vibe 泄露字段（如 Claude Code 的 `metadata.user_id`）以及会触发 422 的空值/`null`；

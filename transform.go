@@ -34,6 +34,7 @@ type Config struct {
 	NormalizeToolCallIDs   bool
 	ConvertThinkingHistory bool
 	ExtraBody              map[string]any
+	MaxRequestBytes        int
 }
 
 // RequestContext carries per-request metadata (resolved session / parent session IDs) for Vibe emulation & template expansion.
@@ -117,6 +118,7 @@ func DefaultConfig() Config {
 		NormalizeToolCallIDs:   true,
 		ConvertThinkingHistory: true,
 		ExtraBody:              DefaultExtraBody(),
+		MaxRequestBytes:        defaultMaxRequestBytes,
 	}
 }
 
@@ -259,90 +261,12 @@ var forbiddenTopLevelFieldSet = func() map[string]struct{} {
 	return m
 }()
 
-var messageReasoningFields = []string{"reasoning_content", "reasoning", "reasoning_text", "reasoning_details"}
+const messageReasoningDetailsField = "reasoning_details"
 
-// restrictedReasoningEffortLevels lists only models with explicitly constrained wire-level values.
-// Unknown models remain pass-through; no requested level is ever remapped to another level.
-var restrictedReasoningEffortLevels = []struct {
-	modelPattern string
-	levels       []string
-}{
-	// DeepSeek: supports none, low, high, xhigh, max.
-	{modelPattern: "*deepseek*", levels: []string{"none", "low", "high", "xhigh", "max"}},
-
-	// GLM 5.2 (zai-glm-5-2, glm-5-2, glm-5.2): supports all standard levels except auto.
-	// Must come before *zai-glm* so zai-glm-5-2 does not fall into the 5.3 subset.
-	{modelPattern: "*glm-5?2*", levels: []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}},
-
-	// GLM 5.3 and GLM 5.3 Flash (zai-glm-5-3, zai-glm-5-3-flash, glm-5.3, etc.): supports low, high, max.
-	{modelPattern: "*glm-5?3*", levels: []string{"low", "high", "max"}},
-
-	// Fallback for other GLM-5 aliases (zai-glm-5, zai-glm-latest, glm-5-latest → GLM 5.3 levels).
-	{modelPattern: "*zai-glm*", levels: []string{"low", "high", "max"}},
-	{modelPattern: "*glm-5*", levels: []string{"low", "high", "max"}},
-
-	// Mistral Large 4 (mistral-large-4, mistral-large-4-0, mistral-large-latest) supports low, medium, high.
-	{modelPattern: "mistral-large-4*", levels: []string{"low", "medium", "high"}},
-	{modelPattern: "mistral-large-latest", levels: []string{"low", "medium", "high"}},
-
-	// Mistral Small 4 / Medium 3.x / Magistral / Vibe CLI models support none and high only.
-	{modelPattern: "mistral-small-2603*", levels: []string{"none", "high"}},
-	{modelPattern: "mistral-small-4*", levels: []string{"none", "high"}},
-	{modelPattern: "mistral-small-latest", levels: []string{"none", "high"}},
-	{modelPattern: "mistral-medium*", levels: []string{"none", "high"}},
-	{modelPattern: "magistral-*", levels: []string{"none", "high"}},
-	{modelPattern: "mistral-vibe-*", levels: []string{"none", "high"}},
-
-	// Non-reasoning Mistral models (legacy Mistral Large, Codestral, Ministral, Mistral Code, Voxtral).
-	{modelPattern: "mistral-large*", levels: []string{}},
-	{modelPattern: "codestral*", levels: []string{}},
-	{modelPattern: "ministral*", levels: []string{}},
-	{modelPattern: "mistral-code*", levels: []string{}},
-	{modelPattern: "voxtral*", levels: []string{}},
-}
-
-// isKnownNonReasoningModel reports whether model is known to reject reasoning_effort AND replayed thinking blocks (code 3051).
-func isKnownNonReasoningModel(model string) bool {
-	levels, restricted := resolveReasoningEffortSupport(model)
-	return restricted && len(levels) == 0
-}
-
-// nonVisionModelPatterns lists models on Mistral's endpoint with capabilities.vision == false (reject image_url with HTTP 400 code 3051).
-// Order matters: zai-glm-5-3-flash has vision=true and is checked first before *glm-5*.
-var nonVisionModelPatterns = []struct {
-	pattern string
-	vision  bool
-}{
-	{"*glm-5?3-flash*", true},
-	{"*zai-glm*", false},
-	{"*glm-5*", false},
-	{"codestral*", false},
-	{"mistral-code*", false},
-	{"voxtral*", false},
-}
-
-func isKnownNonVisionModel(model string) bool {
-	m := stripThinkingSuffix(model)
-	for _, entry := range nonVisionModelPatterns {
-		if matchPattern(entry.pattern, m) {
-			return !entry.vision
-		}
-	}
-	return false
-}
-
-// max8ImagesModelPatterns lists vision models on Mistral's endpoint that enforce a strict <= 8 images/request cap (HTTP 400 code 3051).
-// Models like mistral-large-4, deepseek-v4-1-flash-1017, and ministral-* accept > 8 images natively and are left uncapped.
-var max8ImagesModelPatterns = []string{
-	"mistral-small*",
-	"mistral-medium*",
-	"magistral-*",
-	"mistral-vibe-*",
-	"mistral-large-24*",
-	"mistral-large-25*",
-	"pixtral*",
-	"*glm-5?3-flash*",
-}
+var (
+	messageTextReasoningFields = []string{"reasoning_content", "reasoning", "reasoning_text"}
+	messageReasoningFields     = append(append([]string(nil), messageTextReasoningFields...), messageReasoningDetailsField)
+)
 
 const (
 	maxMistralCappedImages = 8
@@ -350,28 +274,103 @@ const (
 	nonVisionImageNotice   = "[Image]"
 )
 
-func maxAllowedImagesForModel(model string) int {
-	if isKnownNonVisionModel(model) {
-		return 0
-	}
+// modelProfile holds all wire-level capability constraints for a matched model family.
+// Entries are evaluated in order; more specific patterns (e.g. *glm-5?3-flash*, *glm-5?2*,
+// mistral-large-4*, mistral-large-24*/25*) MUST precede broader family wildcards.
+type modelProfile struct {
+	pattern          string
+	effortRestricted bool     // false => pass reasoning_effort through untouched; true => only effortLevels allowed (empty => non-reasoning)
+	effortLevels     []string // valid levels when effortRestricted == true
+	vision           bool     // false => text-only (replace image_url with [Image])
+	maxImages        int      // 0 => text-only, >0 => keep N most recent images, -1 => unlimited
+}
+
+var modelCapabilities = []modelProfile{
+	// DeepSeek: supports none, low, high, xhigh, max; unlimited vision.
+	{pattern: "*deepseek*", effortRestricted: true, effortLevels: []string{"none", "low", "high", "xhigh", "max"}, vision: true, maxImages: -1},
+
+	// GLM 5.3 Flash: vision-capable with <= 8 images cap; must precede *glm-5?3* / *zai-glm* / *glm-5*.
+	{pattern: "*glm-5?3-flash*", effortRestricted: true, effortLevels: []string{"low", "high", "max"}, vision: true, maxImages: maxMistralCappedImages},
+
+	// GLM 5.2 (zai-glm-5-2, glm-5-2, glm-5.2): all standard levels except auto; text-only.
+	{pattern: "*glm-5?2*", effortRestricted: true, effortLevels: []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}, vision: false, maxImages: 0},
+
+	// GLM 5.3 & generic GLM-5 aliases (text-only; supports low, high, max).
+	{pattern: "*glm-5?3*", effortRestricted: true, effortLevels: []string{"low", "high", "max"}, vision: false, maxImages: 0},
+	{pattern: "*zai-glm*", effortRestricted: true, effortLevels: []string{"low", "high", "max"}, vision: false, maxImages: 0},
+	{pattern: "*glm-5*", effortRestricted: true, effortLevels: []string{"low", "high", "max"}, vision: false, maxImages: 0},
+
+	// Mistral Large 4 (mistral-large-4*, mistral-large-latest): supports low, medium, high; unlimited vision.
+	{pattern: "mistral-large-4*", effortRestricted: true, effortLevels: []string{"low", "medium", "high"}, vision: true, maxImages: -1},
+	{pattern: "mistral-large-latest", effortRestricted: true, effortLevels: []string{"low", "medium", "high"}, vision: true, maxImages: -1},
+
+	// Legacy Mistral Large 24xx/25xx: non-reasoning; vision capped at 8 images.
+	{pattern: "mistral-large-24*", effortRestricted: true, effortLevels: []string{}, vision: true, maxImages: maxMistralCappedImages},
+	{pattern: "mistral-large-25*", effortRestricted: true, effortLevels: []string{}, vision: true, maxImages: maxMistralCappedImages},
+	// Other legacy Mistral Large models: non-reasoning; unlimited vision.
+	{pattern: "mistral-large*", effortRestricted: true, effortLevels: []string{}, vision: true, maxImages: -1},
+
+	// Mistral Small 4 / Medium 3.x / Magistral / Vibe CLI: supports none, high; vision capped at 8 images.
+	{pattern: "mistral-small-2603*", effortRestricted: true, effortLevels: []string{"none", "high"}, vision: true, maxImages: maxMistralCappedImages},
+	{pattern: "mistral-small-4*", effortRestricted: true, effortLevels: []string{"none", "high"}, vision: true, maxImages: maxMistralCappedImages},
+	{pattern: "mistral-small-latest", effortRestricted: true, effortLevels: []string{"none", "high"}, vision: true, maxImages: maxMistralCappedImages},
+	// Legacy mistral-small* (e.g. mistral-small-2503): unrestricted effort pass-through, 8-image cap.
+	{pattern: "mistral-small*", effortRestricted: false, vision: true, maxImages: maxMistralCappedImages},
+	{pattern: "mistral-medium*", effortRestricted: true, effortLevels: []string{"none", "high"}, vision: true, maxImages: maxMistralCappedImages},
+	{pattern: "magistral-*", effortRestricted: true, effortLevels: []string{"none", "high"}, vision: true, maxImages: maxMistralCappedImages},
+	{pattern: "mistral-vibe-*", effortRestricted: true, effortLevels: []string{"none", "high"}, vision: true, maxImages: maxMistralCappedImages},
+
+	// Pixtral vision models: unrestricted effort pass-through, 8-image cap.
+	{pattern: "pixtral*", effortRestricted: false, vision: true, maxImages: maxMistralCappedImages},
+
+	// Non-reasoning Mistral models.
+	{pattern: "codestral*", effortRestricted: true, effortLevels: []string{}, vision: false, maxImages: 0},
+	{pattern: "ministral*", effortRestricted: true, effortLevels: []string{}, vision: true, maxImages: -1},
+	{pattern: "mistral-code*", effortRestricted: true, effortLevels: []string{}, vision: false, maxImages: 0},
+	{pattern: "voxtral*", effortRestricted: true, effortLevels: []string{}, vision: false, maxImages: 0},
+}
+
+var defaultModelProfile = modelProfile{vision: true, maxImages: -1}
+
+func resolveModelProfile(model string) (modelProfile, bool) {
 	m := stripThinkingSuffix(model)
-	for _, pat := range max8ImagesModelPatterns {
-		if matchPattern(pat, m) {
-			return maxMistralCappedImages
+	for _, prof := range modelCapabilities {
+		if matchPattern(prof.pattern, m) {
+			return prof, true
 		}
 	}
-	return -1 // unlimited / model-native
+	return defaultModelProfile, false
+}
+
+// isKnownNonReasoningModel reports whether model is known to reject reasoning_effort AND replayed thinking blocks (code 3051).
+func isKnownNonReasoningModel(model string) bool {
+	prof, ok := resolveModelProfile(model)
+	return ok && prof.effortRestricted && len(prof.effortLevels) == 0
+}
+
+func isKnownNonVisionModel(model string) bool {
+	prof, ok := resolveModelProfile(model)
+	return ok && !prof.vision
+}
+
+func maxAllowedImagesForModel(model string) int {
+	prof, ok := resolveModelProfile(model)
+	if !ok {
+		return -1
+	}
+	if !prof.vision {
+		return 0
+	}
+	return prof.maxImages
 }
 
 // resolveReasoningEffortSupport returns the supported levels and whether the model matched a restricted pattern.
 func resolveReasoningEffortSupport(model string) ([]string, bool) {
-	model = stripThinkingSuffix(model)
-	for _, capability := range restrictedReasoningEffortLevels {
-		if matchPattern(capability.modelPattern, model) {
-			return capability.levels, true
-		}
+	prof, ok := resolveModelProfile(model)
+	if !ok || !prof.effortRestricted {
+		return nil, false
 	}
-	return nil, false
+	return prof.effortLevels, true
 }
 
 func isReasoningEffortSupported(model, effort string) bool {
@@ -432,12 +431,24 @@ func marshalNoEscape(v any) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
-func jsonStringValue(raw json.RawMessage) string {
+func extractJSONString(raw json.RawMessage, lower bool) string {
 	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return strings.ToLower(strings.TrimSpace(s))
+	if json.Unmarshal(raw, &s) != nil {
+		return ""
 	}
-	return ""
+	s = strings.TrimSpace(s)
+	if lower {
+		return strings.ToLower(s)
+	}
+	return s
+}
+
+func jsonStringValue(raw json.RawMessage) string {
+	return extractJSONString(raw, true)
+}
+
+func jsonStringValuePreserveCase(raw json.RawMessage) string {
+	return extractJSONString(raw, false)
 }
 
 func jsonIntValue(raw json.RawMessage) (int, bool) {
@@ -698,7 +709,7 @@ func TransformMistralChatRequestWithContext(body []byte, envelopeModel string, c
 	return out, changed
 }
 
-func sanitizeTopLevelProtocolFields(root map[string]json.RawMessage, targetModel string) bool {
+func sanitizeTopLevelProtocolFields(root map[string]json.RawMessage, targetModel string, checkToolsAndRF bool) bool {
 	changed := false
 
 	// 1. Rename "seed" -> "random_seed"
@@ -751,27 +762,29 @@ func sanitizeTopLevelProtocolFields(root map[string]json.RawMessage, targetModel
 			changed = true
 		}
 	}
-	if rfRaw, hasRF := root["response_format"]; hasRF {
-		var rf map[string]json.RawMessage
-		if json.Unmarshal(rfRaw, &rf) == nil && rf != nil {
-			if jsRaw, hasJS := rf["json_schema"]; hasJS && string(bytes.TrimSpace(jsRaw)) != "null" {
-				var js map[string]json.RawMessage
-				if json.Unmarshal(jsRaw, &js) == nil && js != nil {
-					jsChanged := false
-					if strictRaw, hasStrict := js["strict"]; hasStrict && string(bytes.TrimSpace(strictRaw)) == "null" {
-						delete(js, "strict")
-						jsChanged = true
-					}
-					if schemaRaw, hasSchema := js["schema"]; hasSchema && string(bytes.TrimSpace(schemaRaw)) != "null" {
-						if normSchema, sChg := normalizeToolParametersSchema(schemaRaw); sChg {
-							js["schema"] = normSchema
+	if checkToolsAndRF {
+		if rfRaw, hasRF := root["response_format"]; hasRF {
+			var rf map[string]json.RawMessage
+			if json.Unmarshal(rfRaw, &rf) == nil && rf != nil {
+				if jsRaw, hasJS := rf["json_schema"]; hasJS && string(bytes.TrimSpace(jsRaw)) != "null" {
+					var js map[string]json.RawMessage
+					if json.Unmarshal(jsRaw, &js) == nil && js != nil {
+						jsChanged := false
+						if strictRaw, hasStrict := js["strict"]; hasStrict && string(bytes.TrimSpace(strictRaw)) == "null" {
+							delete(js, "strict")
 							jsChanged = true
 						}
-					}
-					if jsChanged {
-						rf["json_schema"], _ = marshalNoEscape(js)
-						root["response_format"], _ = marshalNoEscape(rf)
-						changed = true
+						if schemaRaw, hasSchema := js["schema"]; hasSchema && string(bytes.TrimSpace(schemaRaw)) != "null" {
+							if normSchema, sChg := normalizeToolParametersSchema(schemaRaw); sChg {
+								js["schema"] = normSchema
+								jsChanged = true
+							}
+						}
+						if jsChanged {
+							rf["json_schema"], _ = marshalNoEscape(js)
+							root["response_format"], _ = marshalNoEscape(rf)
+							changed = true
+						}
 					}
 				}
 			}
@@ -838,110 +851,113 @@ func sanitizeTopLevelProtocolFields(root map[string]json.RawMessage, targetModel
 	}
 
 	// 5. Sanitize tools & normalize Gemini uppercase JSON Schema types (lazy re-marshal only when changed)
-	if toolsRaw, ok := root["tools"]; ok && string(bytes.TrimSpace(toolsRaw)) != "null" {
-		var tools []json.RawMessage
-		if json.Unmarshal(toolsRaw, &tools) == nil {
-			toolsChanged := false
-			var kept []json.RawMessage
-			ensureKept := func(upTo int) {
-				if kept == nil {
-					kept = make([]json.RawMessage, 0, len(tools))
-					kept = append(kept, tools[:upTo]...)
-				}
-			}
-			for idx, rawTool := range tools {
-				var t map[string]json.RawMessage
-				if json.Unmarshal(rawTool, &t) != nil || t == nil {
-					ensureKept(idx)
-					toolsChanged = true
-					continue
-				}
-				var typ string
-				hasType := false
-				if typeRaw, exists := t["type"]; exists {
-					hasType = json.Unmarshal(typeRaw, &typ) == nil && typ != ""
-				}
-				toolChanged := false
-				if !hasType {
-					typ = "function"
-					toolChanged = true
-				}
-				if typ != "function" && typ != "image_generation" && typ != "document_library" && typ != "connector" {
-					ensureKept(idx)
-					toolsChanged = true
-					continue
-				}
-				if typ == "function" {
-					for k := range t {
-						if k != "type" && k != "function" {
-							toolChanged = true
-							break
-						}
+	if checkToolsAndRF {
+		if toolsRaw, ok := root["tools"]; ok && string(bytes.TrimSpace(toolsRaw)) != "null" {
+			var tools []json.RawMessage
+			if json.Unmarshal(toolsRaw, &tools) == nil {
+				toolsChanged := false
+				var kept []json.RawMessage
+				ensureKept := func(upTo int) {
+					if kept == nil {
+						kept = make([]json.RawMessage, 0, len(tools))
+						kept = append(kept, tools[:upTo]...)
 					}
-					var fn map[string]json.RawMessage
-					fnChanged := false
-					if json.Unmarshal(t["function"], &fn) != nil || fn == nil {
-						fn = map[string]json.RawMessage{}
-						for _, k := range []string{"name", "description", "parameters", "strict"} {
-							if v, exists := t[k]; exists {
-								fn[k] = v
+				}
+				for idx, rawTool := range tools {
+					var t map[string]json.RawMessage
+					if json.Unmarshal(rawTool, &t) != nil || t == nil {
+						ensureKept(idx)
+						toolsChanged = true
+						continue
+					}
+					var typ string
+					hasType := false
+					if typeRaw, exists := t["type"]; exists {
+						hasType = json.Unmarshal(typeRaw, &typ) == nil && typ != ""
+					}
+					toolChanged := false
+					if !hasType {
+						typ = "function"
+						toolChanged = true
+					}
+					if typ != "function" && typ != "image_generation" && typ != "document_library" && typ != "connector" {
+						ensureKept(idx)
+						toolsChanged = true
+						continue
+					}
+					if typ == "function" {
+						for k := range t {
+							if k != "type" && k != "function" {
+								toolChanged = true
+								break
 							}
 						}
-						fnChanged = true
-					} else {
-						for k := range fn {
-							if k != "name" && k != "description" && k != "parameters" && k != "strict" {
-								delete(fn, k)
+						var fn map[string]json.RawMessage
+						fnChanged := false
+						if json.Unmarshal(t["function"], &fn) != nil || fn == nil {
+							fn = map[string]json.RawMessage{}
+							for _, k := range []string{"name", "description", "parameters", "strict"} {
+								if v, exists := t[k]; exists {
+									fn[k] = v
+								}
+							}
+							fnChanged = true
+						} else {
+							for k := range fn {
+								if k != "name" && k != "description" && k != "parameters" && k != "strict" {
+									delete(fn, k)
+									fnChanged = true
+								}
+							}
+						}
+						for _, optNull := range []string{"description", "strict"} {
+							if v, exists := fn[optNull]; exists && string(bytes.TrimSpace(v)) == "null" {
+								delete(fn, optNull)
 								fnChanged = true
 							}
 						}
-					}
-					for _, optNull := range []string{"description", "strict"} {
-						if v, exists := fn[optNull]; exists && string(bytes.TrimSpace(v)) == "null" {
-							delete(fn, optNull)
+						if pRaw, hasP := fn["parameters"]; !hasP || string(bytes.TrimSpace(pRaw)) == "null" {
+							fn["parameters"] = json.RawMessage(`{"type":"object","properties":{}}`)
+							fnChanged = true
+						} else if normP, pChg := normalizeToolParametersSchema(pRaw); pChg {
+							fn["parameters"] = normP
 							fnChanged = true
 						}
-					}
-					if pRaw, hasP := fn["parameters"]; !hasP || string(bytes.TrimSpace(pRaw)) == "null" {
-						fn["parameters"] = json.RawMessage(`{"type":"object","properties":{}}`)
-						fnChanged = true
-					} else if normP, pChg := normalizeToolParametersSchema(pRaw); pChg {
-						fn["parameters"] = normP
-						fnChanged = true
-					}
-					if fnChanged || toolChanged {
-						ensureKept(idx)
-						toolsChanged = true
-						fnBytes := t["function"]
-						if fnChanged {
-							fnBytes, _ = marshalNoEscape(fn)
+						if fnChanged || toolChanged {
+							ensureKept(idx)
+							toolsChanged = true
+							fnBytes := t["function"]
+							if fnChanged {
+								fnBytes, _ = marshalNoEscape(fn)
+							}
+							cleanBytes, _ := marshalNoEscape(map[string]json.RawMessage{
+								"type":     json.RawMessage(`"function"`),
+								"function": fnBytes,
+							})
+							kept = append(kept, cleanBytes)
+						} else if kept != nil {
+							kept = append(kept, rawTool)
 						}
-						cleanBytes, _ := marshalNoEscape(map[string]json.RawMessage{
-							"type":     json.RawMessage(`"function"`),
-							"function": fnBytes,
-						})
-						kept = append(kept, cleanBytes)
 					} else if kept != nil {
 						kept = append(kept, rawTool)
 					}
-				} else if kept != nil {
-					kept = append(kept, rawTool)
 				}
-			}
-			keptCount := len(tools)
-			if kept != nil {
-				keptCount = len(kept)
-			}
-			if toolsChanged || keptCount == 0 {
-				if keptCount == 0 {
-					delete(root, "tools")
-					delete(root, "tool_choice")
-				} else {
-					root["tools"], _ = marshalNoEscape(kept)
+				keptCount := len(tools)
+				if kept != nil {
+					keptCount = len(kept)
 				}
-				changed = true
+				if toolsChanged || keptCount == 0 {
+					if keptCount == 0 {
+						delete(root, "tools")
+						delete(root, "tool_choice")
+					} else {
+						root["tools"], _ = marshalNoEscape(kept)
+					}
+					changed = true
+				}
 			}
 		}
+
 	}
 
 	// 5b. Sanitize tool_choice and drop orphaned tool_choice when no tools remain
@@ -1050,7 +1066,7 @@ func transformMistralChatRequestDetailed(body []byte, envelopeModel string, cfg 
 	targetModel := resolveEffectiveEffortModel(envelopeModel, bodyModel)
 
 	changed := false
-	if sanitizeTopLevelProtocolFields(root, targetModel) {
+	if sanitizeTopLevelProtocolFields(root, targetModel, true) {
 		changed = true
 	}
 
@@ -1097,18 +1113,21 @@ func transformMistralChatRequestDetailed(body []byte, envelopeModel string, cfg 
 		}
 	}
 
+	_, hasExtraMetaObj := cfg.ExtraBody["metadata"].(map[string]any)
 	if cfg.EmulateVibeClient {
 		var configuredExtraMeta map[string]any
-		if len(cfg.ExtraBody) > 0 {
-			if em, ok := cfg.ExtraBody["metadata"].(map[string]any); ok {
-				configuredExtraMeta = em
-			}
+		if hasExtraMetaObj {
+			configuredExtraMeta = cfg.ExtraBody["metadata"].(map[string]any)
 		}
 		if applyVibeMetadataEmulation(root, rawMsgs, cfg, sessionID, parentSessionID, configuredExtraMeta) {
 			changed = true
 		}
-	} else if pruneEmptyMetadataValues(root) {
-		changed = true
+	} else if !hasExtraMetaObj {
+		// When extra_body has a metadata map, applyDefaultExtraBody prunes empty/null metadata
+		// in the same pass; only run standalone pruning when no extra_body.metadata map exists.
+		if pruneEmptyMetadataValues(root) {
+			changed = true
+		}
 	}
 
 	if len(cfg.ExtraBody) > 0 {
@@ -1116,7 +1135,10 @@ func transformMistralChatRequestDetailed(body []byte, envelopeModel string, cfg 
 			changed = true
 			// Re-enforce top-level Mistral wire invariants so extra_body cannot reintroduce
 			// forbidden fields (e.g. store), unsupported reasoning_effort, or max_tokens conflicts.
-			if sanitizeTopLevelProtocolFields(root, targetModel) {
+			// Skip re-parsing tools/response_format unless extra_body explicitly carries those keys.
+			_, extraHasTools := cfg.ExtraBody["tools"]
+			_, extraHasRF := cfg.ExtraBody["response_format"]
+			if sanitizeTopLevelProtocolFields(root, targetModel, extraHasTools || extraHasRF) {
 				changed = true
 			}
 		}
@@ -1154,14 +1176,79 @@ var (
 		"x-opencode-session-id",
 		"conversation-id",
 	}
+	sessionHeaderRank = func() map[string]int {
+		m := make(map[string]int, len(sessionHeaderPriority))
+		for i, h := range sessionHeaderPriority {
+			m[h] = i
+		}
+		return m
+	}()
 )
 
-func jsonStringValuePreserveCase(raw json.RawMessage) string {
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return strings.TrimSpace(s)
+type parsedRequestHeaders struct {
+	userAgent string
+	xAffinity string
+	sessionID string
+}
+
+// extractRequestHeadersFast scans inbound headers in a single pass to extract User-Agent,
+// X-Affinity, and the highest-priority session ID without repeated case-insensitive map walks.
+func extractRequestHeadersFast(headers map[string][]string) parsedRequestHeaders {
+	var out parsedRequestHeaders
+	if len(headers) == 0 {
+		return out
 	}
-	return ""
+	bestRank := len(sessionHeaderPriority) + 1
+	for k, vals := range headers {
+		val := ""
+		for _, v := range vals {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				val = trimmed
+				break
+			}
+		}
+		if val == "" {
+			continue
+		}
+		low := strings.ToLower(strings.TrimSpace(k))
+		switch low {
+		case "user-agent":
+			if out.userAgent == "" {
+				out.userAgent = val
+			}
+		case "x-affinity":
+			if out.xAffinity == "" {
+				out.xAffinity = val
+			}
+		}
+		if rank, ok := sessionHeaderRank[low]; ok && rank < bestRank {
+			if cleaned := sanitizeClientSessionID(val); cleaned != "" {
+				bestRank = rank
+				out.sessionID = cleaned
+			}
+		}
+	}
+	return out
+}
+
+// looksLikeOpenAIChatBody performs a lightweight top-level shape check used only when
+// SourceFormat is omitted, avoiding destructive OpenAI Chat rewrites on non-OpenAI payloads.
+func looksLikeOpenAIChatBody(body []byte) bool {
+	var root map[string]json.RawMessage
+	if json.Unmarshal(body, &root) != nil || root == nil {
+		return false
+	}
+	if _, hasContents := root["contents"]; hasContents {
+		return false
+	}
+	if _, hasInput := root["input"]; hasInput {
+		return false
+	}
+	if _, hasSystem := root["system"]; hasSystem {
+		return false
+	}
+	_, hasMessages := root["messages"]
+	return hasMessages
 }
 
 func formatDeterministicUUID(domain, seed string) string {
@@ -1215,19 +1302,6 @@ func cleanHostSessionID(raw string) string {
 		}
 	}
 	return sanitizeClientSessionID(s)
-}
-
-func extractHeaderCI(headers map[string][]string, name string) string {
-	for k, vals := range headers {
-		if strings.EqualFold(strings.TrimSpace(k), name) {
-			for _, v := range vals {
-				if trimmed := strings.TrimSpace(v); trimmed != "" {
-					return trimmed
-				}
-			}
-		}
-	}
-	return ""
 }
 
 func extractClaudeMetadataSessionID(userID string) string {
@@ -1295,14 +1369,7 @@ func extractSessionIDFromBody(body []byte) string {
 }
 
 func extractSessionIDFromHeaders(headers map[string][]string) string {
-	for _, h := range sessionHeaderPriority {
-		if val := extractHeaderCI(headers, h); val != "" {
-			if cleaned := sanitizeClientSessionID(val); cleaned != "" {
-				return cleaned
-			}
-		}
-	}
-	return ""
+	return extractRequestHeadersFast(headers).sessionID
 }
 
 func extractSessionIDFromHostMetadata(meta map[string]any) string {
@@ -1564,10 +1631,6 @@ func extractJSONStringPrefixFast(trimmed json.RawMessage, maxBytes int) (string,
 	return string(slice), true
 }
 
-func extractTextForSessionSeed(raw json.RawMessage) string {
-	return extractTextForSessionSeedLimited(raw, 0)
-}
-
 func extractTextForSessionSeedLimited(raw json.RawMessage, maxBytes int) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
@@ -1792,13 +1855,6 @@ func extractGeminiUserTurnText(c geminiContentTurn) string {
 		}
 	}
 	return strings.TrimSpace(b.String())
-}
-
-// extractCrossProtoFingerprintFromSourceBody returns the per-request cross-protocol fingerprint
-// (system + first user + last user).
-func extractCrossProtoFingerprintFromSourceBody(sourceFormat string, body []byte) string {
-	reqFP, _ := extractCrossProtoFingerprintsFromSourceBody(sourceFormat, body)
-	return reqFP
 }
 
 // extractCrossProtoFingerprintsFromSourceBody returns:
@@ -2187,7 +2243,7 @@ func isMeaningfulReasoningText(s string) bool {
 }
 
 func extractMessageReasoning(m map[string]json.RawMessage) string {
-	for _, f := range []string{"reasoning_content", "reasoning", "reasoning_text"} {
+	for _, f := range messageTextReasoningFields {
 		if raw, ok := m[f]; ok {
 			var s string
 			if json.Unmarshal(raw, &s) == nil && isMeaningfulReasoningText(s) {
@@ -2195,7 +2251,7 @@ func extractMessageReasoning(m map[string]json.RawMessage) string {
 			}
 		}
 	}
-	if raw, ok := m["reasoning_details"]; ok {
+	if raw, ok := m[messageReasoningDetailsField]; ok {
 		var details []struct {
 			Text    string `json:"text"`
 			Summary string `json:"summary"`
@@ -2279,35 +2335,30 @@ func normalizeFilePartDataURL(val, filename string) string {
 	return "data:" + mime + ";base64," + trimmed
 }
 
-func isImageFilePart(urlOrData, filename string) bool {
-	trimmed := strings.TrimSpace(urlOrData)
-	if hasPrefixFoldASCII(trimmed, "data:image/") {
-		return true
-	}
-	if !hasPrefixFoldASCII(trimmed, "data:") {
-		clean := strings.SplitN(strings.SplitN(trimmed, "?", 2)[0], "#", 2)[0]
-		lowClean := strings.ToLower(clean)
-		for _, ext := range []string{".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff"} {
-			if strings.HasSuffix(lowClean, ext) {
-				return true
-			}
-		}
-	}
-	fn := strings.TrimSpace(filename)
-	if fn != "" {
-		clean := strings.ToLower(strings.SplitN(strings.SplitN(fn, "?", 2)[0], "#", 2)[0])
-		for _, ext := range []string{".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff"} {
-			if strings.HasSuffix(clean, ext) {
-				return true
-			}
+var imageFileExtensions = []string{".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif"}
+
+func hasImageExtension(s string) bool {
+	clean := strings.ToLower(strings.SplitN(strings.SplitN(s, "?", 2)[0], "#", 2)[0])
+	for _, ext := range imageFileExtensions {
+		if strings.HasSuffix(clean, ext) {
+			return true
 		}
 	}
 	return false
 }
 
-func sanitizeContentParts(raw json.RawMessage) (json.RawMessage, bool) {
-	out, changed, _, _ := sanitizeContentPartsInspect(raw, false)
-	return out, changed
+func isImageFilePart(urlOrData, filename string) bool {
+	trimmed := strings.TrimSpace(urlOrData)
+	if hasPrefixFoldASCII(trimmed, "data:image/") {
+		return true
+	}
+	if !hasPrefixFoldASCII(trimmed, "data:") && hasImageExtension(trimmed) {
+		return true
+	}
+	if fn := strings.TrimSpace(filename); fn != "" && hasImageExtension(fn) {
+		return true
+	}
+	return false
 }
 
 // sanitizeContentPartsInspect sanitizes content array blocks and optionally returns the parsed
@@ -2374,6 +2425,18 @@ func sanitizeContentPartsInspect(raw json.RawMessage, trackImages bool) (json.Ra
 						p["document_name"], _ = marshalNoEscape(name)
 					}
 				}
+				delete(p, "file")
+				delete(p, "file_data")
+				delete(p, "file_url")
+				changed = true
+			} else {
+				// Mistral rejects type:"file" with 422; downgrade empty file parts to a text placeholder.
+				placeholder := "[File]"
+				if name := strings.TrimSpace(fileObj.Filename); name != "" {
+					placeholder = "[File: " + name + "]"
+				}
+				p["type"] = json.RawMessage(`"text"`)
+				p["text"], _ = marshalNoEscape(placeholder)
 				delete(p, "file")
 				delete(p, "file_data")
 				delete(p, "file_url")
@@ -3355,15 +3418,13 @@ func transformMistralResponseWithScope(body []byte, scope responseNormalizationS
 
 // TransformMistralResponse converts Mistral streaming SSE chunks or non-streaming JSON responses
 // with typed thinking content arrays into standard OpenAI reasoning_content + string content.
-func TransformMistralResponse(body []byte, stream bool) ([]byte, bool) {
-	_ = stream
+func TransformMistralResponse(body []byte) ([]byte, bool) {
 	return transformMistralResponseCore(body, true)
 }
 
 // TransformMistralResponseScoped behaves like TransformMistralResponse, except text-only
 // content chunk lists (without any thinking chunk) are flattened only when allowTextOnlyFlatten is true.
-func TransformMistralResponseScoped(body []byte, stream, allowTextOnlyFlatten bool) ([]byte, bool) {
-	_ = stream
+func TransformMistralResponseScoped(body []byte, allowTextOnlyFlatten bool) ([]byte, bool) {
 	return transformMistralResponseCore(body, allowTextOnlyFlatten)
 }
 
@@ -3377,30 +3438,49 @@ func transformMistralResponseCore(body []byte, allowTextOnlyFlatten bool) ([]byt
 		return transformSingleJSONResponse(body, allowTextOnlyFlatten, true)
 	}
 
-	lines := bytes.Split(body, []byte("\n"))
+	// Zero-allocation line scan over SSE chunks; allocate output buffer only if a line actually changes.
+	var out bytes.Buffer
 	anyChanged := false
-	for i, line := range lines {
-		cr := bytes.HasSuffix(line, []byte("\r"))
-		clean := bytes.TrimRight(line, "\r")
+	copiedUpTo := 0
+	pos := 0
+	for pos <= len(body) {
+		nl := bytes.IndexByte(body[pos:], '\n')
+		lineEnd := len(body)
+		nextPos := len(body) + 1
+		if nl >= 0 {
+			lineEnd = pos + nl
+			nextPos = lineEnd + 1
+		}
+		line := body[pos:lineEnd]
+		cr := len(line) > 0 && line[len(line)-1] == '\r'
+		clean := line
+		if cr {
+			clean = line[:len(line)-1]
+		}
 		trimmedLeft := bytes.TrimLeft(clean, " \t")
-		if !bytes.HasPrefix(trimmedLeft, []byte("data:")) {
-			continue
-		}
-		payload := bytes.TrimSpace(trimmedLeft[len("data:"):])
-		if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) || payload[0] != '{' {
-			continue
-		}
-		if newPayload, chg := transformSingleJSONResponse(payload, allowTextOnlyFlatten, false); chg {
-			newLine := append([]byte("data: "), newPayload...)
-			if cr {
-				newLine = append(newLine, '\r')
+		if bytes.HasPrefix(trimmedLeft, []byte("data:")) {
+			payload := bytes.TrimSpace(trimmedLeft[len("data:"):])
+			if len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) && payload[0] == '{' {
+				if newPayload, chg := transformSingleJSONResponse(payload, allowTextOnlyFlatten, false); chg {
+					if !anyChanged {
+						out.Grow(len(body) + 64)
+						anyChanged = true
+					}
+					out.Write(body[copiedUpTo:pos])
+					out.WriteString("data: ")
+					out.Write(newPayload)
+					if cr {
+						out.WriteByte('\r')
+					}
+					copiedUpTo = lineEnd
+				}
 			}
-			lines[i] = newLine
-			anyChanged = true
 		}
+		pos = nextPos
 	}
 	if !anyChanged {
 		return body, false
 	}
-	return bytes.Join(lines, []byte("\n")), true
+	out.Write(body[copiedUpTo:])
+	return out.Bytes(), true
 }

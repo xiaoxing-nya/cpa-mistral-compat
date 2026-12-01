@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
@@ -20,11 +21,13 @@ import (
 )
 
 const (
-	abiVersion      uint32 = 1
-	schemaVersion   uint32 = 7
-	pluginName             = "cpa-mistral-compat"
-	pluginVersion          = "0.3.2"
-	maxRequestBytes        = 1 << 30
+	abiVersion             uint32 = 1
+	schemaVersion          uint32 = 7
+	pluginName                    = "cpa-mistral-compat"
+	pluginVersion                 = "0.3.2"
+	defaultMaxRequestBytes        = 64 << 20  // 64 MiB default inbound request cap
+	hardMaxRequestBytes           = 256 << 20 // 256 MiB hard ceiling (safe for C.int & OOM guard)
+	maxHostResponseBytes          = 64 << 20  // 64 MiB cap on host callback responses (safe for C.int)
 )
 
 type envelope struct {
@@ -39,8 +42,7 @@ type envelopeError struct {
 }
 
 type lifecycleRequest struct {
-	ConfigYAML    []byte `json:"config_yaml"`
-	SchemaVersion uint32 `json:"schema_version"`
+	ConfigYAML []byte `json:"config_yaml"`
 }
 
 type configField struct {
@@ -91,27 +93,41 @@ const (
 	maxCrossProtoQueuePerKey = 8
 )
 
+type respScopeCacheSnapshot struct {
+	epoch uint64
+	items map[string]responseNormalizationScope
+}
+
 var (
 	activeCfg atomic.Pointer[Config]
 	configGen atomic.Uint64
 
 	refreshMu sync.Mutex
 
-	discoveredMu                 sync.RWMutex
-	mistralCredIDs               = map[string]bool{}
-	knownCredIDs                 = map[string]bool{}
-	unknownCredCache             = map[string]time.Time{}
+	// Credential discovery state (isolated from response & cross-proto locks).
+	credMu                sync.RWMutex
+	mistralCredIDs        = map[string]bool{}
+	knownCredIDs          = map[string]bool{}
+	unknownCredCache      = map[string]time.Time{}
+	lastDiscovery         time.Time
+	discoveryBackoffUntil time.Time
+
+	// Response model scoping state + lock-free per-model scope cache.
+	respModelMu                  sync.RWMutex
 	mistralResponseModels        = map[string]bool{}
 	nonMistralResponseModels     = map[string]bool{}
 	observedMistralRespModels    = map[string]bool{}
 	observedNonMistralRespModels = map[string]bool{}
+	respScopeEpoch               atomic.Uint64
+	respScopeCache               atomic.Pointer[respScopeCacheSnapshot]
+
+	// Cross-protocol correlation state.
 	// Keyed by exact (SourceFormat|model|fingerprint) with a 60s TTL because CPA's
 	// RequestTransformRequest carries no RequestID. Per-key FIFO queue keeps concurrent
 	// identical-prompt sessions isolated when delivered in order; unmatched requests pass through.
+	crossProtoMu             sync.RWMutex
 	crossProtoMistralTargets = map[string][]crossProtoTargetInfo{}
 	crossProtoBaseCount      = map[string]int{}
-	lastDiscovery            time.Time
-	discoveryBackoffUntil    time.Time
 
 	hostAPICaller = callHostAPI
 )
@@ -170,7 +186,11 @@ func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t,
 		writeResponse(response, errorEnvelope("invalid_method", "method is required"))
 		return 1
 	}
-	if uint64(requestLen) > maxRequestBytes {
+	limit := uint64(getConfig().MaxRequestBytes)
+	if limit == 0 {
+		limit = defaultMaxRequestBytes
+	}
+	if uint64(requestLen) > limit {
 		writeResponse(response, errorEnvelope("request_too_large", "request exceeds maximum size"))
 		return 1
 	}
@@ -221,6 +241,7 @@ type pluginConfigYAML struct {
 	NormalizeToolCallIDs *bool   `yaml:"normalize_tool_call_ids"`
 	ConvertThinking      *bool   `yaml:"convert_thinking_history"`
 	ExtraBody            any     `yaml:"extra_body"`
+	MaxRequestBytes      *int64  `yaml:"max_request_bytes"`
 }
 
 func normalizeYAMLObjectValue(fieldName string, raw any) (any, error) {
@@ -349,6 +370,16 @@ func applyPluginConfigStruct(cfg *Config, pc pluginConfigYAML) error {
 	if hasExtraBody {
 		cfg.ExtraBody = extraBody
 	}
+	if pc.MaxRequestBytes != nil {
+		if *pc.MaxRequestBytes <= 0 {
+			return fmt.Errorf("max_request_bytes: must be a positive integer")
+		}
+		if *pc.MaxRequestBytes > hardMaxRequestBytes {
+			cfg.MaxRequestBytes = hardMaxRequestBytes
+		} else {
+			cfg.MaxRequestBytes = int(*pc.MaxRequestBytes)
+		}
+	}
 	return nil
 }
 
@@ -381,12 +412,13 @@ func updateConfigFromYAML(raw []byte) error {
 	}
 	configGen.Add(1)
 	activeCfg.Store(&cfg)
+	invalidateRespScopeCache()
 
-	discoveredMu.Lock()
+	credMu.Lock()
 	lastDiscovery = time.Time{}
 	discoveryBackoffUntil = time.Time{}
 	clear(unknownCredCache)
-	discoveredMu.Unlock()
+	credMu.Unlock()
 	return nil
 }
 
@@ -421,13 +453,13 @@ func buildRegistration() ([]byte, error) {
 				{
 					Name:        "normalize_tool_call_ids",
 					Type:        "boolean",
-					Default:     true,
+					Default:     defCfg.NormalizeToolCallIDs,
 					Description: "自动修正工具调用 ID：Mistral 严格要求 tool_call_id 为 9 位字母数字，开启后会把不合规范的 ID 稳定转成 9 位格式，防止报错 422。建议保持开启。 | Normalize tool_call_id into Mistral's required 9-character alphanumeric format to avoid 422 errors. Keep enabled.",
 				},
 				{
 					Name:        "convert_thinking_history",
 					Type:        "boolean",
-					Default:     true,
+					Default:     defCfg.ConvertThinkingHistory,
 					Description: "回传历史思考过程：把历史助手消息里的 reasoning_content 转成 Mistral 原生 thinking 块发回去，多轮推理更连贯。建议保持开启。 | Convert historical assistant reasoning_content into Mistral native thinking blocks for better multi-turn reasoning continuity. Keep enabled.",
 				},
 				{
@@ -686,7 +718,7 @@ func markCrossProtoMistralTarget(fromFmt, model, upstreamModel, fp, sessionID, p
 		upstreamModel:   upstreamModel,
 		remaining:       expectedNormalizeCalls,
 	}
-	discoveredMu.Lock()
+	crossProtoMu.Lock()
 	if len(crossProtoMistralTargets) >= maxCrossProtoTargets {
 		for oldKey, queue := range crossProtoMistralTargets {
 			if len(queue) == 0 || now.Sub(queue[len(queue)-1].ts) > crossProtoTargetTTL {
@@ -716,13 +748,13 @@ func markCrossProtoMistralTarget(fromFmt, model, upstreamModel, fp, sessionID, p
 	if !existed {
 		crossProtoBaseCount[baseKey]++
 		crossProtoMistralTargets[fpKey] = []crossProtoTargetInfo{entry}
-		discoveredMu.Unlock()
+		crossProtoMu.Unlock()
 		return
 	}
-	// Drop stale unconsumed entries before appending a new concurrent entry.
+	// Drop already-consumed entries (remaining <= 0) and stale unconsumed orphans before enqueuing.
 	live := queue[:0]
 	for _, item := range queue {
-		if now.Sub(item.ts) <= crossProtoQueueOrphanTTL {
+		if item.remaining > 0 && now.Sub(item.ts) <= crossProtoQueueOrphanTTL {
 			live = append(live, item)
 		}
 	}
@@ -736,7 +768,7 @@ func markCrossProtoMistralTarget(fromFmt, model, upstreamModel, fp, sessionID, p
 		live = append(live, entry)
 	}
 	crossProtoMistralTargets[fpKey] = live
-	discoveredMu.Unlock()
+	crossProtoMu.Unlock()
 }
 
 func hasAnyCrossProtoMistralTarget(fromFmt, model string) bool {
@@ -744,13 +776,13 @@ func hasAnyCrossProtoMistralTarget(fromFmt, model string) bool {
 	if baseKey == "" {
 		return false
 	}
-	discoveredMu.RLock()
+	crossProtoMu.RLock()
 	if crossProtoBaseCount[baseKey] > 0 {
-		discoveredMu.RUnlock()
+		crossProtoMu.RUnlock()
 		return true
 	}
 	if len(crossProtoMistralTargets) == 0 || len(crossProtoBaseCount) > 0 {
-		discoveredMu.RUnlock()
+		crossProtoMu.RUnlock()
 		return false
 	}
 	// Slow fallback only if a test populated crossProtoMistralTargets directly without markCrossProtoMistralTarget.
@@ -758,11 +790,11 @@ func hasAnyCrossProtoMistralTarget(fromFmt, model string) bool {
 	prefix := baseKey + "|"
 	for k, queue := range crossProtoMistralTargets {
 		if (k == baseKey || strings.HasPrefix(k, prefix)) && len(queue) > 0 && now.Sub(queue[len(queue)-1].ts) <= crossProtoTargetTTL {
-			discoveredMu.RUnlock()
+			crossProtoMu.RUnlock()
 			return true
 		}
 	}
-	discoveredMu.RUnlock()
+	crossProtoMu.RUnlock()
 	return false
 }
 
@@ -772,27 +804,13 @@ func getCrossProtoMistralTarget(fromFmt, model, fp string) (crossProtoTargetInfo
 		return crossProtoTargetInfo{}, false
 	}
 	now := time.Now()
-	discoveredMu.RLock()
+	crossProtoMu.Lock()
+	defer crossProtoMu.Unlock()
+
 	queue, ok := crossProtoMistralTargets[fpKey]
 	if !ok || len(queue) == 0 {
-		discoveredMu.RUnlock()
 		return crossProtoTargetInfo{}, false
 	}
-	// Fast path: single live entry needs no write lock.
-	if len(queue) == 1 && now.Sub(queue[0].ts) <= crossProtoTargetTTL {
-		entry := queue[0]
-		discoveredMu.RUnlock()
-		return entry, true
-	}
-	discoveredMu.RUnlock()
-
-	discoveredMu.Lock()
-	defer discoveredMu.Unlock()
-	queue, ok = crossProtoMistralTargets[fpKey]
-	if !ok || len(queue) == 0 {
-		return crossProtoTargetInfo{}, false
-	}
-	// Drop expired entries from head.
 	idx := 0
 	for idx < len(queue) && now.Sub(queue[idx].ts) > crossProtoTargetTTL {
 		idx++
@@ -813,6 +831,12 @@ func getCrossProtoMistralTarget(fromFmt, model, fp string) (crossProtoTargetInfo
 			crossProtoMistralTargets[fpKey] = queue[1:]
 		}
 	} else {
+		// Single-entry queue: decrement remaining to 0 so the next distinct session with the same
+		// fingerprint replaces it immediately on markCrossProtoMistralTarget, while still allowing
+		// an immediate paired working-payload request.normalize if another plugin mutated Body.
+		if queue[0].remaining > 0 {
+			queue[0].remaining--
+		}
 		crossProtoMistralTargets[fpKey] = queue
 	}
 	return entry, true
@@ -822,24 +846,54 @@ func normResponseModelKey(model string) string {
 	return strings.ToLower(strings.TrimSpace(stripThinkingSuffix(model)))
 }
 
+func invalidateRespScopeCache() {
+	respScopeEpoch.Add(1)
+	respScopeCache.Store(nil)
+}
+
 func noteObservedResponseModel(model string, isMistral bool) {
 	k := normResponseModelKey(model)
 	if k == "" {
 		return
 	}
-	discoveredMu.Lock()
+	// Fast path: steady-state traffic hits already-recorded models under a shared read lock.
+	respModelMu.RLock()
 	if isMistral {
-		if len(observedMistralRespModels) >= 512 {
-			clear(observedMistralRespModels)
+		if observedMistralRespModels[k] {
+			respModelMu.RUnlock()
+			return
 		}
-		observedMistralRespModels[k] = true
 	} else {
-		if len(observedNonMistralRespModels) >= 512 {
-			clear(observedNonMistralRespModels)
+		if observedNonMistralRespModels[k] {
+			respModelMu.RUnlock()
+			return
 		}
-		observedNonMistralRespModels[k] = true
 	}
-	discoveredMu.Unlock()
+	respModelMu.RUnlock()
+
+	respModelMu.Lock()
+	changed := false
+	if isMistral {
+		if !observedMistralRespModels[k] {
+			if len(observedMistralRespModels) >= 512 {
+				clear(observedMistralRespModels)
+			}
+			observedMistralRespModels[k] = true
+			changed = true
+		}
+	} else {
+		if !observedNonMistralRespModels[k] {
+			if len(observedNonMistralRespModels) >= 512 {
+				clear(observedNonMistralRespModels)
+			}
+			observedNonMistralRespModels[k] = true
+			changed = true
+		}
+	}
+	if changed {
+		invalidateRespScopeCache()
+	}
+	respModelMu.Unlock()
 }
 
 type responseNormalizationScope uint8
@@ -850,20 +904,13 @@ const (
 	responseScopeFullMistral                                    // Confirmed Mistral-only model: full normalization including text-only array flattening.
 )
 
-func resolveResponseNormalizationScope(model string, cfg Config) responseNormalizationScope {
+func computeResponseNormalizationScopeLocked(model string, cfg Config) responseNormalizationScope {
 	k := normResponseModelKey(model)
 	if k == "" {
 		return responseScopeThinkingOnly
 	}
-	discoveredMu.RLock()
-	obsMistral := observedMistralRespModels[k]
-	obsNonMistral := observedNonMistralRespModels[k]
-	regMistral := mistralResponseModels[k]
-	regNonMistral := nonMistralResponseModels[k]
-	discoveredMu.RUnlock()
-
-	isMistral := obsMistral || regMistral
-	isNonMistral := obsNonMistral || regNonMistral
+	isMistral := observedMistralRespModels[k] || mistralResponseModels[k]
+	isNonMistral := observedNonMistralRespModels[k] || nonMistralResponseModels[k]
 
 	// Confirmed non-Mistral-only model (never observed or registered on Mistral):
 	// override even Mistral model-name patterns so another provider serving e.g. "mistral-large-4" stays untouched.
@@ -884,6 +931,40 @@ func resolveResponseNormalizationScope(model string, cfg Config) responseNormali
 		return responseScopeFullMistral
 	}
 	return responseScopeThinkingOnly
+}
+
+func resolveResponseNormalizationScope(model string, cfg Config) responseNormalizationScope {
+	epoch := respScopeEpoch.Load()
+	if snap := respScopeCache.Load(); snap != nil && snap.epoch == epoch {
+		if scope, ok := snap.items[model]; ok {
+			return scope
+		}
+	}
+
+	respModelMu.Lock()
+	defer respModelMu.Unlock()
+
+	epoch = respScopeEpoch.Load()
+	snap := respScopeCache.Load()
+	if snap != nil && snap.epoch == epoch {
+		if scope, ok := snap.items[model]; ok {
+			return scope
+		}
+	}
+	scope := computeResponseNormalizationScopeLocked(model, cfg)
+	nextSize := 1
+	if snap != nil && snap.epoch == epoch && len(snap.items) < 512 {
+		nextSize = len(snap.items) + 1
+	}
+	nextItems := make(map[string]responseNormalizationScope, nextSize)
+	if snap != nil && snap.epoch == epoch && len(snap.items) < 512 {
+		for k, v := range snap.items {
+			nextItems[k] = v
+		}
+	}
+	nextItems[model] = scope
+	respScopeCache.Store(&respScopeCacheSnapshot{epoch: epoch, items: nextItems})
+	return scope
 }
 
 func handleMethod(method string, reqBytes []byte) ([]byte, error) {
@@ -956,6 +1037,7 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 			reqBody = decodeInterceptBody(req.RawBody)
 		}
 
+		parsedHdrs := extractRequestHeadersFast(req.Headers)
 		var respHeaders map[string][]string
 		setRespHeader := func(k, v string) {
 			if respHeaders == nil {
@@ -964,14 +1046,22 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 			respHeaders[k] = []string{v}
 		}
 		if cfg.EmulateVibeClient {
-			currentUA := extractHeaderCI(req.Headers, "user-agent")
-			if ShouldOverrideUserAgent(currentUA) {
+			if ShouldOverrideUserAgent(parsedHdrs.userAgent) {
 				setRespHeader("User-Agent", EffectiveVibeUserAgent(cfg))
 			}
 		}
 
+		// Guard empty SourceFormat: avoid mutating non-OpenAI payloads (e.g. Claude/Gemini/Responses)
+		// if a host ever omits SourceFormat.
+		if srcFmt == "" && len(reqBody) > 0 && !looksLikeOpenAIChatBody(reqBody) {
+			if len(respHeaders) > 0 {
+				return okEnvelope(requestInterceptResp{Headers: respHeaders})
+			}
+			return emptyInterceptEnvelope, nil
+		}
+
 		if srcFmt == "" || srcFmt == "openai" {
-			headerSID := extractSessionIDFromHeaders(req.Headers)
+			headerSID := parsedHdrs.sessionID
 			metaSID := extractSessionIDFromHostMetadata(req.Metadata)
 			parentSessionID := extractParentSessionIDFromRequest(req.Metadata, headerSID)
 
@@ -1002,7 +1092,7 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 					affinitySeed = resolvedSessionID
 				}
 				if affinityUUID := NormalizeToVibeUUID(affinitySeed); affinityUUID != "" {
-					if !strings.EqualFold(extractHeaderCI(req.Headers, "x-affinity"), affinityUUID) {
+					if !strings.EqualFold(parsedHdrs.xAffinity, affinityUUID) {
 						setRespHeader("X-Affinity", affinityUUID)
 					}
 				}
@@ -1016,7 +1106,15 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 		// Cross-protocol request (claude / openai-response / gemini -> openai):
 		// extract session/fingerprint, strip unsupported source thinking before ApplyRequestThinkingDoc,
 		// emulate official Vibe headers, and record the exact fingerprinted target for request.normalize.
-		sessionID := extractSessionIDFromRequest(req.Headers, req.Metadata, reqBody)
+		sessionID := parsedHdrs.sessionID
+		if sessionID == "" {
+			if bodySID := extractSessionIDFromBody(reqBody); bodySID != "" {
+				sessionID = sanitizeClientSessionID(bodySID)
+			}
+		}
+		if sessionID == "" {
+			sessionID = extractSessionIDFromHostMetadata(req.Metadata)
+		}
 		parentSessionID := extractParentSessionIDFromRequest(req.Metadata, sessionID)
 		if cfg.EmulateVibeClient {
 			affinitySeed := parentSessionID
@@ -1024,13 +1122,13 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 				affinitySeed = sessionID
 			}
 			if affinityUUID := NormalizeToVibeUUID(affinitySeed); affinityUUID != "" {
-				if !strings.EqualFold(extractHeaderCI(req.Headers, "x-affinity"), affinityUUID) {
+				if !strings.EqualFold(parsedHdrs.xAffinity, affinityUUID) {
 					setRespHeader("X-Affinity", affinityUUID)
 				}
 			}
 		}
 		fp, rootFP := extractCrossProtoFingerprintsFromSourceBody(srcFmt, reqBody)
-		if cfg.EmulateVibeClient && respHeaders["X-Affinity"] == nil && extractHeaderCI(req.Headers, "x-affinity") == "" && rootFP != "" {
+		if cfg.EmulateVibeClient && respHeaders["X-Affinity"] == nil && parsedHdrs.xAffinity == "" && rootFP != "" {
 			// Synthesize a stable root-session UUID from the conversation-root fingerprint so X-Affinity
 			// stays sticky across turns and matches request.normalize's session_id / prompt_cache_key.
 			rootUUID := formatDeterministicUUID("cpa-mistral-compat:cross-root:v1", srcFmt+"|"+strings.ToLower(strings.TrimSpace(stripThinkingSuffix(req.Model)))+"|"+rootFP)
@@ -1143,7 +1241,7 @@ func callHostAPI(method string, payload []byte) ([]byte, bool) {
 	if resp.ptr != nil {
 		defer C.cpa_free_host_buffer(resp.ptr, resp.len)
 	}
-	if rc != 0 || resp.ptr == nil {
+	if rc != 0 || resp.ptr == nil || uint64(resp.len) > maxHostResponseBytes || uint64(resp.len) > math.MaxInt32 {
 		return nil, false
 	}
 	out := C.GoBytes(resp.ptr, C.int(resp.len))
@@ -1185,8 +1283,8 @@ func isMistralProviderKey(provider, baseURL string, cfg Config) bool {
 }
 
 func isMistralCredential(authID, authIndex string) bool {
-	discoveredMu.RLock()
-	defer discoveredMu.RUnlock()
+	credMu.RLock()
+	defer credMu.RUnlock()
 	if authID != "" && mistralCredIDs[authID] {
 		return true
 	}
@@ -1226,9 +1324,9 @@ func refreshCredentials(callbackID, unseenID1, unseenID2 string, cfg Config) {
 	if callbackID == "" {
 		return
 	}
-	discoveredMu.RLock()
+	credMu.RLock()
 	fresh := isCredentialsFreshLocked(unseenID1, unseenID2)
-	discoveredMu.RUnlock()
+	credMu.RUnlock()
 	if fresh {
 		return
 	}
@@ -1236,21 +1334,41 @@ func refreshCredentials(callbackID, unseenID1, unseenID2 string, cfg Config) {
 	refreshMu.Lock()
 	defer refreshMu.Unlock()
 
-	discoveredMu.RLock()
+	credMu.RLock()
 	fresh = isCredentialsFreshLocked(unseenID1, unseenID2)
-	discoveredMu.RUnlock()
+	credMu.RUnlock()
 	if fresh {
 		return
 	}
 
 	startGen := configGen.Load()
 	reqBody, _ := json.Marshal(map[string]string{"host_callback_id": callbackID})
+	caller := hostAPICaller
+
+	// Issue host.auth.list and host.auth.models concurrently inside the active callback window
+	// so expiration pays one RTT instead of two sequential C ABI round-trips.
+	var (
+		listRaw, modelsRaw []byte
+		listCallOK         bool
+		modelsCallOK       bool
+		wg                 sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		listRaw, listCallOK = caller("host.auth.list", reqBody)
+	}()
+	go func() {
+		defer wg.Done()
+		modelsRaw, modelsCallOK = caller("host.auth.models", reqBody)
+	}()
+	wg.Wait()
 
 	nextMistral := map[string]bool{}
 	nextKnown := map[string]bool{}
 	listOK := false
 
-	if listRaw, ok := hostAPICaller("host.auth.list", reqBody); ok {
+	if listCallOK {
 		var listResp struct {
 			Files []struct {
 				ID        string `json:"id"`
@@ -1283,7 +1401,7 @@ func refreshCredentials(callbackID, unseenID1, unseenID2 string, cfg Config) {
 	modelsOK := false
 	nextMistralModels := map[string]bool{}
 	nextNonMistralModels := map[string]bool{}
-	if modelsRaw, ok := hostAPICaller("host.auth.models", reqBody); ok {
+	if modelsCallOK {
 		var modelsResp struct {
 			Credentials []struct {
 				ID        string   `json:"id"`
@@ -1328,25 +1446,23 @@ func refreshCredentials(callbackID, unseenID1, unseenID2 string, cfg Config) {
 	}
 
 	now := time.Now()
-	discoveredMu.Lock()
-	defer discoveredMu.Unlock()
-
-	// Do not publish a snapshot computed against a stale config generation.
 	if configGen.Load() != startGen {
 		return
 	}
 
+	credMu.Lock()
+	if configGen.Load() != startGen {
+		credMu.Unlock()
+		return
+	}
 	if !listOK && !modelsOK {
 		discoveryBackoffUntil = now.Add(discoveryNegativeTTL)
+		credMu.Unlock()
 		return
 	}
 	if len(nextKnown) > 0 || (listOK && modelsOK) {
 		mistralCredIDs = nextMistral
 		knownCredIDs = nextKnown
-	}
-	if modelsOK {
-		mistralResponseModels = nextMistralModels
-		nonMistralResponseModels = nextNonMistralModels
 	}
 	if listOK || modelsOK {
 		lastDiscovery = now
@@ -1367,6 +1483,17 @@ func refreshCredentials(callbackID, unseenID1, unseenID2 string, cfg Config) {
 		} else if id != "" {
 			delete(unknownCredCache, id)
 		}
+	}
+	credMu.Unlock()
+
+	if modelsOK {
+		respModelMu.Lock()
+		if configGen.Load() == startGen {
+			mistralResponseModels = nextMistralModels
+			nonMistralResponseModels = nextNonMistralModels
+			invalidateRespScopeCache()
+		}
+		respModelMu.Unlock()
 	}
 }
 
