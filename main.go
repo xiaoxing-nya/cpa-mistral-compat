@@ -22,7 +22,7 @@ const (
 	abiVersion      uint32 = 1
 	schemaVersion   uint32 = 7
 	pluginName             = "cpa-mistral-compat"
-	pluginVersion          = "0.2.2"
+	pluginVersion          = "0.2.3"
 	maxRequestBytes        = 1 << 30
 )
 
@@ -73,6 +73,11 @@ type registrationResponse struct {
 	Capabilities  capabilities `json:"capabilities"`
 }
 
+type crossProtoTargetInfo struct {
+	ts        time.Time
+	sessionID string
+}
+
 var (
 	activeCfg atomic.Pointer[Config]
 
@@ -86,7 +91,7 @@ var (
 	// Keyed by (SourceFormat, upstreamModel) with a 60s TTL because CPA's
 	// RequestTransformRequest carries no RequestID; concurrent Mistral and
 	// non-Mistral requests on the exact same pair share a known narrow race window.
-	crossProtoMistralTargets = map[string]time.Time{}
+	crossProtoMistralTargets = map[string]crossProtoTargetInfo{}
 	lastDiscovery            time.Time
 
 	hostAPICaller = callHostAPI
@@ -194,6 +199,63 @@ type pluginConfigYAML struct {
 	Providers            any   `yaml:"providers"`
 	NormalizeToolCallIDs *bool `yaml:"normalize_tool_call_ids"`
 	ConvertThinking      *bool `yaml:"convert_thinking_history"`
+	ExtraBody            any   `yaml:"extra_body"`
+}
+
+func normalizeYAMLObjectValue(fieldName string, raw any) (any, error) {
+	switch v := raw.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, val := range v {
+			nv, err := normalizeYAMLObjectValue(fieldName+"."+k, val)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = nv
+		}
+		return out, nil
+	case map[any]any:
+		out := make(map[string]any, len(v))
+		for k, val := range v {
+			ks, ok := k.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s: object keys must be strings", fieldName)
+			}
+			nv, err := normalizeYAMLObjectValue(fieldName+"."+ks, val)
+			if err != nil {
+				return nil, err
+			}
+			out[ks] = nv
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			nv, err := normalizeYAMLObjectValue(fieldName, item)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = nv
+		}
+		return out, nil
+	default:
+		return v, nil
+	}
+}
+
+func parseExtraBodyField(raw any) (map[string]any, bool, error) {
+	if raw == nil {
+		return nil, false, nil
+	}
+	norm, err := normalizeYAMLObjectValue("extra_body", raw)
+	if err != nil {
+		return nil, false, err
+	}
+	obj, ok := norm.(map[string]any)
+	if !ok {
+		return nil, false, fmt.Errorf("extra_body: expected a YAML object/mapping")
+	}
+	return obj, true, nil
 }
 
 func parseStringListField(fieldName string, raw any) ([]string, error) {
@@ -250,6 +312,13 @@ func applyPluginConfigStruct(cfg *Config, pc pluginConfigYAML) error {
 	}
 	if pc.ConvertThinking != nil {
 		cfg.ConvertThinkingHistory = *pc.ConvertThinking
+	}
+	extraBody, hasExtraBody, err := parseExtraBodyField(pc.ExtraBody)
+	if err != nil {
+		return err
+	}
+	if hasExtraBody {
+		cfg.ExtraBody = extraBody
 	}
 	return nil
 }
@@ -323,6 +392,12 @@ func buildRegistration() ([]byte, error) {
 					Default:     true,
 					Description: "Convert assistant reasoning_content into Mistral typed thinking content blocks.",
 				},
+				{
+					Name:        "extra_body",
+					Type:        "object",
+					Default:     defCfg.ExtraBody,
+					Description: "Default extra JSON body fields merged into Mistral requests without overwriting existing values (supports ${sessionId}; set {} to disable).",
+				},
 			},
 		},
 		Capabilities: capabilities{
@@ -357,13 +432,14 @@ type payloadResp struct {
 }
 
 type requestInterceptReq struct {
-	SourceFormat   string         `json:"SourceFormat"`
-	ToFormat       string         `json:"ToFormat"`
-	Model          string         `json:"Model"`
-	RequestedModel string         `json:"RequestedModel"`
-	Body           []byte         `json:"Body"`
-	Metadata       map[string]any `json:"Metadata"`
-	HostCallbackID string         `json:"host_callback_id"`
+	SourceFormat   string              `json:"SourceFormat"`
+	ToFormat       string              `json:"ToFormat"`
+	Model          string              `json:"Model"`
+	RequestedModel string              `json:"RequestedModel"`
+	Headers        map[string][]string `json:"Headers"`
+	Body           []byte              `json:"Body"`
+	Metadata       map[string]any      `json:"Metadata"`
+	HostCallbackID string              `json:"host_callback_id"`
 }
 
 type requestInterceptResp struct {
@@ -431,22 +507,22 @@ func crossProtoTargetKey(fromFmt, model string) string {
 	return strings.ToLower(strings.TrimSpace(fromFmt)) + "|" + m
 }
 
-func markCrossProtoMistralTarget(fromFmt, model string) {
+func markCrossProtoMistralTarget(fromFmt, model, sessionID string) {
 	k := crossProtoTargetKey(fromFmt, model)
 	if k == "" {
 		return
 	}
 	now := time.Now()
 	discoveredMu.Lock()
-	for oldKey, ts := range crossProtoMistralTargets {
-		if now.Sub(ts) > 60*time.Second {
+	for oldKey, entry := range crossProtoMistralTargets {
+		if now.Sub(entry.ts) > 60*time.Second {
 			delete(crossProtoMistralTargets, oldKey)
 		}
 	}
 	if len(crossProtoMistralTargets) >= 512 {
 		clear(crossProtoMistralTargets)
 	}
-	crossProtoMistralTargets[k] = now
+	crossProtoMistralTargets[k] = crossProtoTargetInfo{ts: now, sessionID: sessionID}
 	discoveredMu.Unlock()
 }
 
@@ -460,19 +536,19 @@ func clearCrossProtoMistralTarget(fromFmt, model string) {
 	discoveredMu.Unlock()
 }
 
-func isCrossProtoMistralTarget(fromFmt, model string) bool {
+func getCrossProtoMistralTarget(fromFmt, model string) (crossProtoTargetInfo, bool) {
 	k := crossProtoTargetKey(fromFmt, model)
 	if k == "" {
-		return false
+		return crossProtoTargetInfo{}, false
 	}
 	now := time.Now()
 	discoveredMu.RLock()
-	ts, ok := crossProtoMistralTargets[k]
+	entry, ok := crossProtoMistralTargets[k]
 	discoveredMu.RUnlock()
-	if !ok {
-		return false
+	if !ok || now.Sub(entry.ts) > 60*time.Second {
+		return crossProtoTargetInfo{}, false
 	}
-	return now.Sub(ts) <= 60*time.Second
+	return entry, true
 }
 
 func normResponseModelKey(model string) string {
@@ -583,6 +659,8 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 			return emptyInterceptEnvelope, nil
 		}
 
+		sessionID := extractSessionIDFromRequest(req.Headers, req.Metadata, req.Body)
+
 		if srcFmt == "" || srcFmt == "openai" {
 			if len(req.Body) == 0 {
 				return emptyInterceptEnvelope, nil
@@ -591,7 +669,7 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 			if model == "" {
 				model = req.RequestedModel
 			}
-			if out, changed := TransformMistralChatRequest(req.Body, model, cfg); changed {
+			if out, changed := TransformMistralChatRequestWithContext(req.Body, model, cfg, RequestContext{SessionID: sessionID}); changed {
 				return okEnvelope(requestInterceptResp{Body: out})
 			}
 			return emptyInterceptEnvelope, nil
@@ -599,8 +677,8 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 
 		// Cross-protocol request (claude / openai-response / gemini -> openai):
 		// strip unsupported source thinking here (before ApplyRequestThinkingDoc reads OriginalRequest),
-		// and mark the (SourceFormat, upstreamModel) pair for post-translation normalization in request.normalize.
-		markCrossProtoMistralTarget(srcFmt, req.Model)
+		// and mark the (SourceFormat, upstreamModel) pair with its session ID for request.normalize.
+		markCrossProtoMistralTarget(srcFmt, req.Model, sessionID)
 		if len(req.Body) > 0 {
 			if out, changed := StripUnsupportedSourceThinking(req.Body, srcFmt, req.Model, req.RequestedModel); changed {
 				return okEnvelope(requestInterceptResp{Body: out})
@@ -626,10 +704,11 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 		if fromFmt == "" || fromFmt == "openai" {
 			return emptyPayloadEnvelope, nil
 		}
-		if !isCrossProtoMistralTarget(fromFmt, req.Model) {
+		targetInfo, ok := getCrossProtoMistralTarget(fromFmt, req.Model)
+		if !ok {
 			return emptyPayloadEnvelope, nil
 		}
-		if out, changed := TransformMistralChatRequest(req.Body, req.Model, cfg); changed {
+		if out, changed := TransformMistralChatRequestWithContext(req.Body, req.Model, cfg, RequestContext{SessionID: targetInfo.sessionID}); changed {
 			return okEnvelope(payloadResp{Body: out})
 		}
 		return emptyPayloadEnvelope, nil

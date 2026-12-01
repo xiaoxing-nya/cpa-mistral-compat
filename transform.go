@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"path"
 	"regexp"
@@ -16,6 +18,22 @@ type Config struct {
 	Providers              []string
 	NormalizeToolCallIDs   bool
 	ConvertThinkingHistory bool
+	ExtraBody              map[string]any
+}
+
+// RequestContext carries per-request metadata (e.g. resolved session ID) for template expansion.
+type RequestContext struct {
+	SessionID string
+}
+
+// DefaultExtraBody returns a fresh copy of the default extra request body merged into Mistral requests.
+func DefaultExtraBody() map[string]any {
+	return map[string]any{
+		"metadata": map[string]any{
+			"call_source": "vibe_code",
+		},
+		"prompt_cache_key": "${sessionId}",
+	}
 }
 
 // DefaultConfig returns out-of-the-box defaults for Mistral protocol wire-format compatibility.
@@ -42,6 +60,7 @@ func DefaultConfig() Config {
 		},
 		NormalizeToolCallIDs:   true,
 		ConvertThinkingHistory: true,
+		ExtraBody:              DefaultExtraBody(),
 	}
 }
 
@@ -554,9 +573,15 @@ func StripUnsupportedSourceThinking(body []byte, sourceFormat, model, requestedM
 	return out, true
 }
 
-// TransformMistralChatRequest performs pure wire-format normalization from OpenAI Chat Completions to Mistral Chat Completions.
-// It preserves supported reasoning_effort values and omits known-unsupported ones so the upstream model uses its default.
+// TransformMistralChatRequest performs Mistral Chat Completions normalization with an empty RequestContext.
 func TransformMistralChatRequest(body []byte, envelopeModel string, cfg Config) ([]byte, bool) {
+	return TransformMistralChatRequestWithContext(body, envelopeModel, cfg, RequestContext{})
+}
+
+// TransformMistralChatRequestWithContext performs wire-format normalization and default extra_body merging
+// (including ${sessionId} expansion) for Mistral Chat Completions.
+// It preserves supported reasoning_effort values and omits known-unsupported ones so the upstream model uses its default.
+func TransformMistralChatRequestWithContext(body []byte, envelopeModel string, cfg Config, rctx RequestContext) ([]byte, bool) {
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(body, &root); err != nil || root == nil {
 		return body, false
@@ -794,6 +819,24 @@ func TransformMistralChatRequest(body []byte, envelopeModel string, cfg Config) 
 		msgsChanged, newMsgs := transformMessages(rawMsgs, cfg)
 		if msgsChanged {
 			root["messages"], _ = marshalNoEscape(newMsgs)
+			rawMsgs = newMsgs
+			changed = true
+		}
+	}
+
+	// 7. Merge default extra_body fields (e.g. metadata.call_source, prompt_cache_key with ${sessionId})
+	if len(cfg.ExtraBody) > 0 {
+		sessionID := ""
+		if extraBodyNeedsSessionID(cfg.ExtraBody) {
+			sessionID = sanitizeClientSessionID(rctx.SessionID)
+			if sessionID == "" {
+				sessionID = sanitizeClientSessionID(jsonStringValuePreserveCase(root["prompt_cache_key"]))
+			}
+			if sessionID == "" {
+				sessionID = deriveFallbackSessionID(rawMsgs, targetModel)
+			}
+		}
+		if applyDefaultExtraBody(root, cfg.ExtraBody, sessionID) {
 			changed = true
 		}
 	}
@@ -806,6 +849,425 @@ func TransformMistralChatRequest(body []byte, envelopeModel string, cfg Config) 
 		return body, false
 	}
 	return out, true
+}
+
+const sessionIDPlaceholder = "${sessionId}"
+
+var (
+	legacyClaudeSessionRe = regexp.MustCompile(`_session_([A-Za-z0-9_-]+)$`)
+	knownSessionPrefixes  = []string{
+		"lcp:v1:", "lcp:",
+		"ctx:v1:", "ctx:",
+		"codex:", "claude:", "header:", "session:",
+		"affinity:", "slot:", "task:", "conv:",
+		"thread:", "clientreq:", "geminicache:",
+		"pck:", "user:", "execution:", "agy:", "derived:",
+	}
+	sessionHeaderPriority = []string{
+		"x-claude-code-session-id",
+		"session-id",
+		"session_id",
+		"x-session-id",
+		"x-affinity",
+		"x-opencode-session",
+		"x-opencode-session-id",
+		"conversation-id",
+	}
+)
+
+func jsonStringValuePreserveCase(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func formatDeterministicUUID(domain, seed string) string {
+	sum := sha256.Sum256([]byte(domain + "\x00" + seed))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	// RFC 9562 UUIDv8 version (8) and variant (10xx).
+	b[6] = (b[6] & 0x0f) | 0x80
+	b[8] = (b[8] & 0x3f) | 0x80
+	var out [36]byte
+	hex.Encode(out[0:8], b[0:4])
+	out[8] = '-'
+	hex.Encode(out[9:13], b[4:6])
+	out[13] = '-'
+	hex.Encode(out[14:18], b[6:8])
+	out[18] = '-'
+	hex.Encode(out[19:23], b[8:10])
+	out[23] = '-'
+	hex.Encode(out[24:36], b[10:16])
+	return string(out[:])
+}
+
+func sanitizeClientSessionID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) > 64 {
+		return formatDeterministicUUID("cpa-mistral-compat:session:v1", s)
+	}
+	return s
+}
+
+func cleanHostSessionID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for {
+		low := strings.ToLower(s)
+		stripped := false
+		for _, prefix := range knownSessionPrefixes {
+			if strings.HasPrefix(low, prefix) {
+				s = strings.TrimSpace(s[len(prefix):])
+				stripped = true
+				break
+			}
+		}
+		if !stripped || s == "" {
+			break
+		}
+	}
+	return sanitizeClientSessionID(s)
+}
+
+func extractHeaderCI(headers map[string][]string, name string) string {
+	for k, vals := range headers {
+		if strings.EqualFold(strings.TrimSpace(k), name) {
+			for _, v := range vals {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractClaudeMetadataSessionID(userID string) string {
+	trimmed := strings.TrimSpace(userID)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var obj struct {
+			SessionID string `json:"session_id"`
+		}
+		if json.Unmarshal([]byte(trimmed), &obj) == nil && strings.TrimSpace(obj.SessionID) != "" {
+			return strings.TrimSpace(obj.SessionID)
+		}
+	}
+	if m := legacyClaudeSessionRe.FindStringSubmatch(trimmed); len(m) == 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+func extractSessionIDFromBody(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var root map[string]json.RawMessage
+	if json.Unmarshal(body, &root) != nil || root == nil {
+		return ""
+	}
+	if pck := jsonStringValuePreserveCase(root["prompt_cache_key"]); pck != "" {
+		return pck
+	}
+	if convRaw, ok := root["conversation"]; ok {
+		if conv := jsonStringValuePreserveCase(convRaw); conv != "" {
+			return conv
+		}
+		var convObj struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(convRaw, &convObj) == nil && strings.TrimSpace(convObj.ID) != "" {
+			return strings.TrimSpace(convObj.ID)
+		}
+	}
+	if metaRaw, ok := root["metadata"]; ok {
+		var meta map[string]json.RawMessage
+		if json.Unmarshal(metaRaw, &meta) == nil && meta != nil {
+			if sid := jsonStringValuePreserveCase(meta["session_id"]); sid != "" {
+				return sid
+			}
+			if uid := jsonStringValuePreserveCase(meta["user_id"]); uid != "" {
+				if sid := extractClaudeMetadataSessionID(uid); sid != "" {
+					return sid
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractSessionIDFromRequest(headers map[string][]string, meta map[string]any, body []byte) string {
+	for _, h := range sessionHeaderPriority {
+		if val := extractHeaderCI(headers, h); val != "" {
+			if cleaned := sanitizeClientSessionID(val); cleaned != "" {
+				return cleaned
+			}
+		}
+	}
+	if bodySID := extractSessionIDFromBody(body); bodySID != "" {
+		if cleaned := sanitizeClientSessionID(bodySID); cleaned != "" {
+			return cleaned
+		}
+	}
+	if len(meta) > 0 {
+		if v, _ := meta["execution_session_id"].(string); v != "" {
+			if cleaned := cleanHostSessionID(v); cleaned != "" {
+				return cleaned
+			}
+		}
+		canonical, _ := meta["canonical_session_id"].(string)
+		canonicalTrim := strings.TrimSpace(canonical)
+		if canonicalTrim != "" && !strings.HasPrefix(strings.ToLower(canonicalTrim), "lcp:") {
+			if cleaned := cleanHostSessionID(canonicalTrim); cleaned != "" {
+				return cleaned
+			}
+		}
+		if v, _ := meta["derived_session_id"].(string); v != "" {
+			if cleaned := cleanHostSessionID(v); cleaned != "" {
+				return cleaned
+			}
+		}
+		if canonicalTrim != "" {
+			if cleaned := cleanHostSessionID(canonicalTrim); cleaned != "" {
+				return cleaned
+			}
+		}
+		if v, _ := meta["parent_session_id"].(string); v != "" {
+			if cleaned := cleanHostSessionID(v); cleaned != "" {
+				return cleaned
+			}
+		}
+	}
+	return ""
+}
+
+func extractTextForSessionSeed(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	if trimmed[0] == '[' {
+		var parts []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(trimmed, &parts) == nil {
+			var b strings.Builder
+			for _, p := range parts {
+				if p.Type == "text" || p.Type == "input_text" {
+					if t := strings.TrimSpace(p.Text); t != "" {
+						if b.Len() > 0 {
+							b.WriteByte('\n')
+						}
+						b.WriteString(t)
+					}
+				}
+			}
+			return b.String()
+		}
+	}
+	return ""
+}
+
+// deriveFallbackSessionID deterministically derives a conversation-root UUID from leading system
+// instructions and the first user message so multi-turn calls without explicit session headers stay sticky.
+func deriveFallbackSessionID(rawMsgs []json.RawMessage, model string) string {
+	if len(rawMsgs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	if m := strings.ToLower(strings.TrimSpace(stripThinkingSuffix(model))); m != "" {
+		b.WriteString("m:")
+		b.WriteString(m)
+		b.WriteByte('\x00')
+	}
+	gotSystem := false
+	gotUser := false
+	for _, rm := range rawMsgs {
+		var msg map[string]json.RawMessage
+		if json.Unmarshal(rm, &msg) != nil || msg == nil {
+			continue
+		}
+		role := jsonStringValue(msg["role"])
+		switch role {
+		case "system", "developer":
+			if gotUser {
+				continue
+			}
+			if txt := extractTextForSessionSeed(msg["content"]); txt != "" {
+				if len(txt) > 4096 {
+					txt = txt[:4096]
+				}
+				b.WriteString("s:")
+				b.WriteString(txt)
+				b.WriteByte('\x00')
+				gotSystem = true
+			}
+		case "user":
+			if !gotUser {
+				if txt := extractTextForSessionSeed(msg["content"]); txt != "" {
+					if len(txt) > 4096 {
+						txt = txt[:4096]
+					}
+					b.WriteString("u:")
+					b.WriteString(txt)
+					b.WriteByte('\x00')
+					gotUser = true
+				}
+			}
+		}
+		if gotUser {
+			break
+		}
+	}
+	if !gotSystem && !gotUser {
+		return ""
+	}
+	return formatDeterministicUUID("cpa-mistral-compat:conv-root:v1", b.String())
+}
+
+func extraBodyNeedsSessionID(v any) bool {
+	switch node := v.(type) {
+	case string:
+		return strings.Contains(node, sessionIDPlaceholder)
+	case map[string]any:
+		for _, child := range node {
+			if extraBodyNeedsSessionID(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range node {
+			if extraBodyNeedsSessionID(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resolveExtraBodyValue(v any, sessionID string) (any, bool) {
+	switch node := v.(type) {
+	case string:
+		if strings.Contains(node, sessionIDPlaceholder) {
+			if sessionID == "" {
+				return nil, false
+			}
+			return strings.ReplaceAll(node, sessionIDPlaceholder, sessionID), true
+		}
+		return node, true
+	case map[string]any:
+		out := make(map[string]any, len(node))
+		for k, child := range node {
+			if resolved, ok := resolveExtraBodyValue(child, sessionID); ok {
+				out[k] = resolved
+			}
+		}
+		if len(out) == 0 && len(node) > 0 {
+			return nil, false
+		}
+		return out, true
+	case []any:
+		out := make([]any, 0, len(node))
+		for _, item := range node {
+			if resolved, ok := resolveExtraBodyValue(item, sessionID); ok {
+				out = append(out, resolved)
+			}
+		}
+		return out, true
+	default:
+		return v, true
+	}
+}
+
+func isRawMissingOrEmpty(raw json.RawMessage, exists bool) bool {
+	if !exists {
+		return true
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return true
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return strings.TrimSpace(s) == ""
+	}
+	return false
+}
+
+// applyDefaultExtraBody merges default extra fields into root without overwriting existing non-empty values.
+// Nested objects (such as metadata) are recursively default-merged; for metadata, empty/null values are also
+// pruned so Mistral does not reject them with 422 "metadata value cannot be empty".
+func applyDefaultExtraBody(root map[string]json.RawMessage, extra map[string]any, sessionID string) bool {
+	changed := false
+	for key, defVal := range extra {
+		if defMap, isObj := defVal.(map[string]any); isObj {
+			var existing map[string]json.RawMessage
+			rawExisting, hasExisting := root[key]
+			wasValidObj := hasExisting && string(bytes.TrimSpace(rawExisting)) != "null" &&
+				json.Unmarshal(rawExisting, &existing) == nil && existing != nil
+			if !wasValidObj {
+				existing = make(map[string]json.RawMessage, len(defMap))
+			}
+			objChanged := false
+			if key == "metadata" && wasValidObj {
+				for mk, mv := range existing {
+					if isRawMissingOrEmpty(mv, true) {
+						delete(existing, mk)
+						objChanged = true
+					}
+				}
+			}
+			if applyDefaultExtraBody(existing, defMap, sessionID) {
+				objChanged = true
+			}
+			if len(existing) == 0 {
+				if hasExisting {
+					delete(root, key)
+					changed = true
+				}
+				continue
+			}
+			if objChanged || !wasValidObj {
+				if enc, err := marshalNoEscape(existing); err == nil {
+					root[key] = enc
+					changed = true
+				}
+			}
+			continue
+		}
+
+		existingRaw, exists := root[key]
+		if !isRawMissingOrEmpty(existingRaw, exists) {
+			continue
+		}
+		resolved, ok := resolveExtraBodyValue(defVal, sessionID)
+		if !ok {
+			continue
+		}
+		if s, isStr := resolved.(string); isStr && strings.TrimSpace(s) == "" {
+			continue
+		}
+		if enc, err := marshalNoEscape(resolved); err == nil {
+			root[key] = enc
+			changed = true
+		}
+	}
+	return changed
 }
 
 func extractMessageReasoning(m map[string]json.RawMessage) string {

@@ -18,7 +18,7 @@ func resetPluginStateForTest() {
 	knownCredIDs = map[string]bool{}
 	mistralResponseModels = map[string]bool{}
 	nonMistralResponseModels = map[string]bool{}
-	crossProtoMistralTargets = map[string]time.Time{}
+	crossProtoMistralTargets = map[string]crossProtoTargetInfo{}
 	lastDiscovery = time.Now()
 	discoveredMu.Unlock()
 }
@@ -580,5 +580,195 @@ func TestPluginReconfigure_EmptyPayloadResetsToDefaults(t *testing.T) {
 	cfg := getConfig()
 	if !cfg.Enabled || !cfg.NormalizeToolCallIDs {
 		t.Fatalf("expected empty reconfigure to reset to defaults, got %+v", cfg)
+	}
+}
+
+func TestRequestInterceptAfter_DefaultExtraBodyAndSessionIDPropagation(t *testing.T) {
+	resetPluginStateForTest()
+	t.Cleanup(resetPluginStateForTest)
+	discoveredMu.Lock()
+	mistralCredIDs["openai-compatibility:mistral:aaa"] = true
+	knownCredIDs["openai-compatibility:mistral:aaa"] = true
+	knownCredIDs["openai-compatibility:cline-pass:bbb"] = true
+	discoveredMu.Unlock()
+
+	// 1. Same-protocol OpenAI request with CPA canonical_session_id -> injects metadata.call_source & prompt_cache_key.
+	openAIEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Body":           []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hello"}]}`),
+		"Metadata": map[string]any{
+			"selected_auth_id":     "openai-compatibility:mistral:aaa",
+			"canonical_session_id": "codex:11111111-2222-3333-4444-555555555555",
+		},
+	})
+	var openAIResp requestInterceptResp
+	if err := json.Unmarshal(openAIEnv.Result, &openAIResp); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(openAIResp.Body, &got); err != nil {
+		t.Fatalf("unmarshal openAIResp.Body: %v (raw=%s)", err, openAIResp.Body)
+	}
+	metaObj, _ := got["metadata"].(map[string]any)
+	if metaObj["call_source"] != "vibe_code" {
+		t.Fatalf("metadata.call_source = %v, want vibe_code; body=%s", metaObj["call_source"], openAIResp.Body)
+	}
+	if got["prompt_cache_key"] != "11111111-2222-3333-4444-555555555555" {
+		t.Fatalf("prompt_cache_key = %v, want stripped canonical uuid; body=%s", got["prompt_cache_key"], openAIResp.Body)
+	}
+
+	// 2. Client explicit header X-Claude-Code-Session-Id takes precedence over metadata in cross-protocol claude -> openai.
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "claude",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers": map[string][]string{
+			"X-Claude-Code-Session-Id": {"86664afe-a413-4dfb-a787-5aee896d69a0"},
+		},
+		"Body": []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
+		"Metadata": map[string]any{
+			"selected_auth_id":     "openai-compatibility:mistral:aaa",
+			"canonical_session_id": "lcp:v1:should-not-win",
+		},
+	})
+	normEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude",
+		"ToFormat":   "openai",
+		"Model":      "mistral-large-4",
+		"Body":       []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
+	})
+	var normResp payloadResp
+	if err := json.Unmarshal(normEnv.Result, &normResp); err != nil {
+		t.Fatal(err)
+	}
+	var gotCross map[string]any
+	if err := json.Unmarshal(normResp.Body, &gotCross); err != nil {
+		t.Fatalf("unmarshal normResp.Body: %v (raw=%s)", err, normResp.Body)
+	}
+	crossMeta, _ := gotCross["metadata"].(map[string]any)
+	if crossMeta["call_source"] != "vibe_code" {
+		t.Fatalf("cross-proto metadata.call_source = %v, want vibe_code; body=%s", crossMeta["call_source"], normResp.Body)
+	}
+	if gotCross["prompt_cache_key"] != "86664afe-a413-4dfb-a787-5aee896d69a0" {
+		t.Fatalf("cross-proto prompt_cache_key = %v, want claude header session id; body=%s", gotCross["prompt_cache_key"], normResp.Body)
+	}
+
+	// 3. Cross-protocol openai-response preserves client prompt_cache_key even if translator dropped it.
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai-response",
+		"ToFormat":       "openai",
+		"Model":          "zai-glm-5-3",
+		"RequestedModel": "zai-glm-5-3",
+		"Body":           []byte(`{"model":"zai-glm-5-3","prompt_cache_key":"resp-explicit-key-77","input":"hi"}`),
+		"Metadata": map[string]any{
+			"selected_auth_id": "openai-compatibility:mistral:aaa",
+		},
+	})
+	normRespEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "openai-response",
+		"ToFormat":   "openai",
+		"Model":      "zai-glm-5-3",
+		"Body":       []byte(`{"model":"zai-glm-5-3","messages":[{"role":"user","content":"hi"}]}`),
+	})
+	var normResp2 payloadResp
+	_ = json.Unmarshal(normRespEnv.Result, &normResp2)
+	var gotResp2 map[string]any
+	_ = json.Unmarshal(normResp2.Body, &gotResp2)
+	if gotResp2["prompt_cache_key"] != "resp-explicit-key-77" {
+		t.Fatalf("expected responses prompt_cache_key preserved across translation, got %v; body=%s", gotResp2["prompt_cache_key"], normResp2.Body)
+	}
+
+	// 4. Non-Mistral credential must NOT receive extra_body injection.
+	nonMistralEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Body":           []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hello"}]}`),
+		"Metadata": map[string]any{
+			"selected_auth_id":     "openai-compatibility:cline-pass:bbb",
+			"canonical_session_id": "sess-999",
+		},
+	})
+	var nonMistralResp requestInterceptResp
+	_ = json.Unmarshal(nonMistralEnv.Result, &nonMistralResp)
+	if len(nonMistralResp.Body) != 0 {
+		t.Fatalf("expected non-Mistral credential untouched, got: %s", nonMistralResp.Body)
+	}
+}
+
+func TestPluginReconfigure_ExtraBodyCustomDisableAndInvalid(t *testing.T) {
+	resetPluginStateForTest()
+	t.Cleanup(resetPluginStateForTest)
+
+	// 1. Verify default registration advertises extra_body object field.
+	regEnv := callPluginMethodForTest(t, "plugin.register", nil)
+	var reg map[string]any
+	if err := json.Unmarshal(regEnv.Result, &reg); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := reg["metadata"].(map[string]any)
+	fields, _ := meta["ConfigFields"].([]any)
+	found := false
+	for _, f := range fields {
+		fm, _ := f.(map[string]any)
+		if fm["Name"] == "extra_body" && fm["Type"] == "object" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected extra_body ConfigField of type object in registration: %s", regEnv.Result)
+	}
+
+	// 2. Custom extra_body replaces default.
+	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
+		"config_yaml": []byte("extra_body:\n  metadata:\n    call_source: vibe_code\n    session_id: \"${sessionId}\"\n  prompt_cache_key: \"${sessionId}\"\n"),
+	})
+	out, chg := TransformMistralChatRequestWithContext(
+		[]byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
+		"mistral-large-4",
+		getConfig(),
+		RequestContext{SessionID: "sess-custom-42"},
+	)
+	if !chg {
+		t.Fatal("expected custom extra_body to apply")
+	}
+	var got map[string]any
+	_ = json.Unmarshal(out, &got)
+	gotMeta, _ := got["metadata"].(map[string]any)
+	if gotMeta["call_source"] != "vibe_code" || gotMeta["session_id"] != "sess-custom-42" || got["prompt_cache_key"] != "sess-custom-42" {
+		t.Fatalf("unexpected custom extra_body output: %s", out)
+	}
+
+	// 3. Explicit empty object disables default extra_body injection.
+	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
+		"config_yaml": []byte("extra_body: {}\n"),
+	})
+	rawClean := []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`)
+	outDisabled, chgDisabled := TransformMistralChatRequestWithContext(rawClean, "mistral-large-4", getConfig(), RequestContext{SessionID: "sess-1"})
+	if chgDisabled {
+		t.Fatalf("expected extra_body: {} to disable default injection, got: %s", outDisabled)
+	}
+
+	// 4. Invalid extra_body type returns error and preserves previous config.
+	badReq, _ := json.Marshal(map[string]any{
+		"config_yaml": []byte("extra_body: not-an-object\n"),
+	})
+	rawOut, err := handleMethod("plugin.reconfigure", badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env envelope
+	_ = json.Unmarshal(rawOut, &env)
+	if env.OK {
+		t.Fatalf("expected invalid extra_body to fail reconfigure, got OK: %s", rawOut)
+	}
+	if len(getConfig().ExtraBody) != 0 {
+		t.Fatalf("expected previous empty extra_body preserved after invalid reconfigure, got %#v", getConfig().ExtraBody)
 	}
 }

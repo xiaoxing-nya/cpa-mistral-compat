@@ -1,4 +1,4 @@
-# cpa-mistral-compat (v0.2.2)
+# cpa-mistral-compat (v0.2.3)
 
 CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容插件。
 
@@ -21,7 +21,19 @@ CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容�
    - 通过 `host.auth.list` + `host.auth.models`（并发单飞互斥刷新）识别 Mistral 凭证的 `id` / `auth_index`，并在 `request.intercept_after` 校验宿主传入的 `selected_auth_id` / `selected_auth_index`（`before` 阶段保持 `omit_body_before: true` 零拷贝）。非 Mistral 凭证（如 `cline-pass` 等）的请求哪怕模型名或别名完全相同也会零改动直接放行。
 5. **不支持的推理档位自动使用上游默认值**：
    - 对已知受限模型，仅删除其不支持的 `reasoning_effort`（包含不应直接发往 Mistral 的 `auto`）与非推理模型的 `prompt_mode`，让上游按模型默认档位推理；受支持的值与未知模型的值原样保留，绝不映射成其他档位。
-6. **C ABI 安全与无锁配置热重载**：
+6. **默认额外请求体与 `${sessionId}` 展开（`extra_body`）**：
+   - 默认向命中 Mistral 凭证的请求（含同协议与跨协议）合并：
+     ```json
+     {
+       "metadata": {
+         "call_source": "vibe_code"
+       },
+       "prompt_cache_key": "${sessionId}"
+     }
+     ```
+   - 采用默认合并（不覆盖客户端已显式传入的非空 `prompt_cache_key` 或 `metadata.*`），并自动清理 `metadata` 中会导致 Mistral `422` 的 `null` / 空字符串字段；
+   - `${sessionId}` 按优先级自动提取：客户端显式会话头（`X-Claude-Code-Session-Id` / `Session-Id` / `X-Session-Id` / `X-Affinity` 等）→ 源请求体（`prompt_cache_key` / `conversation` / Claude `metadata.user_id`）→ CPA 宿主会话元数据（`execution_session_id` / `canonical_session_id` / `derived_session_id`，自动剥离内部前缀）→ 会话内容根（前导 `system` + 首条 `user`）确定性 UUID 兜底；可在插件 YAML 配置中通过 `extra_body` 覆盖（`extra_body: {}` 关闭）。
+7. **C ABI 安全与无锁配置热重载**：
    - 所有 C 导出入口均有 `defer recover()` 捕获 panic，限制请求体上限并使用原子读写的宿主回调表与带 `NULL` 检查的 `cpa_copy_out`；
    - 配置通过 `atomic.Pointer` 无锁读取，非法 YAML 在 `plugin.reconfigure` 时返回 `invalid_config` 并保留原配置，空配置重置为默认值。
 

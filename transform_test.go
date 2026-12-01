@@ -150,7 +150,9 @@ func TestTransformMistralChatRequest_UnsupportedReasoningEffortUsesUpstreamDefau
 		t.Run(tt.name, func(t *testing.T) {
 			raw, err := json.Marshal(map[string]any{
 				"model": tt.model, "reasoning_effort": tt.effort,
-				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+				"metadata":         map[string]any{"call_source": "vibe_code"},
+				"prompt_cache_key": "sess-existing",
+				"messages":         []any{map[string]any{"role": "user", "content": "hi"}},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -875,7 +877,7 @@ func TestTransformMistralChatRequest_OutputTextEmptyToolsAndDisabledPromptMode(t
 	}
 
 	// 2. Reasoning-capable model without reasoning_effort keeps prompt_mode
-	raw2 := []byte(`{"model":"mistral-large-4","prompt_mode":"reasoning","messages":[{"role":"user","content":"hi"}]}`)
+	raw2 := []byte(`{"model":"mistral-large-4","prompt_mode":"reasoning","metadata":{"call_source":"vibe_code"},"prompt_cache_key":"sess-existing","messages":[{"role":"user","content":"hi"}]}`)
 	out2, chg2 := TransformMistralChatRequest(raw2, "mistral-large-4", DefaultConfig())
 	if chg2 {
 		t.Fatalf("expected reasoning model without reasoning_effort to preserve prompt_mode, got %s", out2)
@@ -897,5 +899,124 @@ func TestTransformMistralChatRequest_DropsNullToolsAndServiceTier(t *testing.T) 
 	}
 	if _, exists := got["service_tier"]; exists {
 		t.Fatalf("service_tier:null survived: %s", out)
+	}
+}
+
+func TestTransformMistralChatRequest_DefaultExtraBodyMergeAndSessionFallback(t *testing.T) {
+	cfg := DefaultConfig()
+
+	// 1. Default injection without explicit sessionId derives a deterministic UUID from conversation root,
+	// stable across multi-turn appends.
+	turn1 := []byte(`{"model":"mistral-large-4","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Hello world"}]}`)
+	turn2 := []byte(`{"model":"mistral-large-4","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Hello world"},{"role":"assistant","content":"Hi!"},{"role":"user","content":"Next question"}]}`)
+	otherConv := []byte(`{"model":"mistral-large-4","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Different task"}]}`)
+
+	out1, chg1 := TransformMistralChatRequest(turn1, "mistral-large-4", cfg)
+	out2, chg2 := TransformMistralChatRequest(turn2, "mistral-large-4", cfg)
+	outOther, _ := TransformMistralChatRequest(otherConv, "mistral-large-4", cfg)
+	if !chg1 || !chg2 {
+		t.Fatalf("expected default extra_body applied on both turns: chg1=%v chg2=%v", chg1, chg2)
+	}
+	var m1, m2, mOther map[string]any
+	_ = json.Unmarshal(out1, &m1)
+	_ = json.Unmarshal(out2, &m2)
+	_ = json.Unmarshal(outOther, &mOther)
+
+	if m1["metadata"].(map[string]any)["call_source"] != "vibe_code" {
+		t.Fatalf("turn1 missing metadata.call_source=vibe_code: %s", out1)
+	}
+	k1, _ := m1["prompt_cache_key"].(string)
+	k2, _ := m2["prompt_cache_key"].(string)
+	kOther, _ := mOther["prompt_cache_key"].(string)
+	if k1 == "" || k1 == "${sessionId}" || len(k1) != 36 {
+		t.Fatalf("unexpected fallback prompt_cache_key: %q", k1)
+	}
+	if k1 != k2 {
+		t.Fatalf("multi-turn fallback prompt_cache_key drifted: %q vs %q", k1, k2)
+	}
+	if k1 == kOther {
+		t.Fatalf("different conversations collided on prompt_cache_key: %q", k1)
+	}
+
+	// 2. Preserves explicit client values, merges nested metadata, and prunes empty/null metadata values (Mistral 422 hazard).
+	withExisting := []byte(`{
+		"model":"mistral-large-4",
+		"prompt_cache_key":"client-key-99",
+		"metadata":{"user_tag":"keep-me","empty_str":"","null_val":null},
+		"messages":[{"role":"user","content":"hi"}]
+	}`)
+	outExisting, chgExisting := TransformMistralChatRequestWithContext(withExisting, "mistral-large-4", cfg, RequestContext{SessionID: "host-session-ignored"})
+	if !chgExisting {
+		t.Fatal("expected metadata merge + empty-value pruning to change body")
+	}
+	var mExisting map[string]any
+	_ = json.Unmarshal(outExisting, &mExisting)
+	if mExisting["prompt_cache_key"] != "client-key-99" {
+		t.Fatalf("explicit prompt_cache_key was overwritten: %v", mExisting["prompt_cache_key"])
+	}
+	metaExisting := mExisting["metadata"].(map[string]any)
+	if metaExisting["call_source"] != "vibe_code" || metaExisting["user_tag"] != "keep-me" {
+		t.Fatalf("unexpected merged metadata: %#v", metaExisting)
+	}
+	if _, hasEmpty := metaExisting["empty_str"]; hasEmpty {
+		t.Fatalf("empty string metadata value was not pruned: %#v", metaExisting)
+	}
+	if _, hasNull := metaExisting["null_val"]; hasNull {
+		t.Fatalf("null metadata value was not pruned: %#v", metaExisting)
+	}
+
+	// 3. Idempotent when request already satisfies defaults.
+	outAgain, chgAgain := TransformMistralChatRequestWithContext(outExisting, "mistral-large-4", cfg, RequestContext{SessionID: "host-session-ignored"})
+	if chgAgain {
+		t.Fatalf("expected second pass to be idempotent, got changed=%v out=%s", chgAgain, outAgain)
+	}
+
+	// 4. Empty messages + no sessionId MUST omit prompt_cache_key instead of emitting literal "${sessionId}" or "".
+	emptyMsgs := []byte(`{"model":"mistral-large-4","messages":[]}`)
+	outEmpty, chgEmpty := TransformMistralChatRequest(emptyMsgs, "mistral-large-4", cfg)
+	if !chgEmpty {
+		t.Fatal("expected metadata.call_source still injected when messages empty")
+	}
+	var mEmpty map[string]any
+	_ = json.Unmarshal(outEmpty, &mEmpty)
+	if _, hasPCK := mEmpty["prompt_cache_key"]; hasPCK {
+		t.Fatalf("expected prompt_cache_key omitted when sessionId unresolved, got: %s", outEmpty)
+	}
+	if mEmpty["metadata"].(map[string]any)["call_source"] != "vibe_code" {
+		t.Fatalf("expected metadata.call_source=vibe_code, got: %s", outEmpty)
+	}
+}
+
+func TestExtractSessionIDFromRequest_PriorityAndPrefixStripping(t *testing.T) {
+	// 1. Claude metadata.user_id JSON format
+	sid := extractSessionIDFromRequest(nil, nil, []byte(`{"metadata":{"user_id":"{\"session_id\":\"claude-json-sess-1\"}"}}`))
+	if sid != "claude-json-sess-1" {
+		t.Fatalf("got %q, want claude-json-sess-1", sid)
+	}
+	// 2. Claude metadata.user_id legacy format
+	sid = extractSessionIDFromRequest(nil, nil, []byte(`{"metadata":{"user_id":"user_deadbeef_account_1_session_550e8400-e29b-41d4-a716-446655440000"}}`))
+	if sid != "550e8400-e29b-41d4-a716-446655440000" {
+		t.Fatalf("got %q, want legacy claude uuid", sid)
+	}
+	// 3. derived_session_id wins over lcp: canonical_session_id, and chained prefixes are stripped.
+	sid = extractSessionIDFromRequest(nil, map[string]any{
+		"canonical_session_id": "lcp:v1:ephemeral-lcp-hash",
+		"derived_session_id":   "derived:ctx:v1:stable-root-42",
+	}, nil)
+	if sid != "stable-root-42" {
+		t.Fatalf("got %q, want stable-root-42", sid)
+	}
+	// 4. execution_session_id wins over canonical_session_id
+	sid = extractSessionIDFromRequest(nil, map[string]any{
+		"execution_session_id": "execution:exec-sess-9",
+		"canonical_session_id": "claude:other-sess",
+	}, nil)
+	if sid != "exec-sess-9" {
+		t.Fatalf("got %q, want exec-sess-9", sid)
+	}
+	// 5. Explicit client header preserves user-chosen prefixes verbatim
+	sid = extractSessionIDFromRequest(map[string][]string{"X-Session-Id": {"task:build-42"}}, nil, nil)
+	if sid != "task:build-42" {
+		t.Fatalf("got %q, want task:build-42 verbatim", sid)
 	}
 }
