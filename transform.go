@@ -1014,7 +1014,10 @@ func sanitizeTopLevelProtocolFields(root map[string]json.RawMessage, targetModel
 	return changed
 }
 
-func pruneEmptyMetadataValues(root map[string]json.RawMessage) bool {
+// sanitizeMistralMetadataValues removes invalid (empty, null, or non-string) entries from
+// request.metadata. Live Mistral Chat API rejects any non-string or empty metadata value with 422
+// ("metadata value must be a string" / "metadata value cannot be empty") regardless of Vibe mode.
+func sanitizeMistralMetadataValues(root map[string]json.RawMessage) bool {
 	rawMeta, hasMeta := root["metadata"]
 	if !hasMeta {
 		return false
@@ -1026,11 +1029,12 @@ func pruneEmptyMetadataValues(root map[string]json.RawMessage) bool {
 	}
 	var meta map[string]json.RawMessage
 	if json.Unmarshal(trimmed, &meta) != nil || meta == nil {
-		return false
+		delete(root, "metadata")
+		return true
 	}
 	metaChanged := false
 	for k, v := range meta {
-		if isRawMissingOrEmpty(v, true) {
+		if !isValidMistralMetadataValue(v) {
 			delete(meta, k)
 			metaChanged = true
 		}
@@ -1123,15 +1127,15 @@ func transformMistralChatRequestDetailed(body []byte, envelopeModel string, cfg 
 			changed = true
 		}
 	} else if !hasExtraMetaObj {
-		// When extra_body has a metadata map, applyDefaultExtraBody prunes empty/null metadata
-		// in the same pass; only run standalone pruning when no extra_body.metadata map exists.
-		if pruneEmptyMetadataValues(root) {
+		// When extra_body has a metadata map, applyDefaultExtraBody sanitizes metadata in the
+		// same pass; otherwise enforce Mistral's non-empty string metadata rule here.
+		if sanitizeMistralMetadataValues(root) {
 			changed = true
 		}
 	}
 
 	if len(cfg.ExtraBody) > 0 {
-		if applyDefaultExtraBody(root, cfg.ExtraBody, sessionID, cfg.EmulateVibeClient) {
+		if applyDefaultExtraBody(root, cfg.ExtraBody, sessionID) {
 			changed = true
 			// Re-enforce top-level Mistral wire invariants so extra_body cannot reintroduce
 			// forbidden fields (e.g. store), unsupported reasoning_effort, or max_tokens conflicts.
@@ -1166,23 +1170,6 @@ var (
 		"thread:", "clientreq:", "geminicache:",
 		"pck:", "user:", "execution:", "agy:", "derived:",
 	}
-	sessionHeaderPriority = []string{
-		"x-claude-code-session-id",
-		"session-id",
-		"session_id",
-		"x-session-id",
-		"x-affinity",
-		"x-opencode-session",
-		"x-opencode-session-id",
-		"conversation-id",
-	}
-	sessionHeaderRank = func() map[string]int {
-		m := make(map[string]int, len(sessionHeaderPriority))
-		for i, h := range sessionHeaderPriority {
-			m[h] = i
-		}
-		return m
-	}()
 )
 
 type parsedRequestHeaders struct {
@@ -1191,15 +1178,60 @@ type parsedRequestHeaders struct {
 	sessionID string
 }
 
-// extractRequestHeadersFast scans inbound headers in a single pass to extract User-Agent,
-// X-Affinity, and the highest-priority session ID without repeated case-insensitive map walks.
+// extractRequestHeadersFast scans inbound headers in a single zero-allocation pass (length-gated
+// EqualFold) to extract User-Agent, X-Affinity, and the highest-priority session ID.
+// Session header priority order:
+//
+//	0: x-claude-code-session-id, 1: session-id, 2: session_id, 3: x-session-id,
+//	4: x-affinity, 5: x-opencode-session, 6: x-opencode-session-id, 7: conversation-id.
 func extractRequestHeadersFast(headers map[string][]string) parsedRequestHeaders {
 	var out parsedRequestHeaders
 	if len(headers) == 0 {
 		return out
 	}
-	bestRank := len(sessionHeaderPriority) + 1
-	for k, vals := range headers {
+	bestRank := 8
+	for rawKey, vals := range headers {
+		k := strings.TrimSpace(rawKey)
+		rank := -1
+		isUA := false
+		isAffinity := false
+		switch len(k) {
+		case 10:
+			switch {
+			case strings.EqualFold(k, "user-agent"):
+				isUA = true
+			case strings.EqualFold(k, "x-affinity"):
+				isAffinity = true
+				rank = 4
+			case strings.EqualFold(k, "session-id"):
+				rank = 1
+			case strings.EqualFold(k, "session_id"):
+				rank = 2
+			}
+		case 12:
+			if strings.EqualFold(k, "x-session-id") {
+				rank = 3
+			}
+		case 15:
+			if strings.EqualFold(k, "conversation-id") {
+				rank = 7
+			}
+		case 18:
+			if strings.EqualFold(k, "x-opencode-session") {
+				rank = 5
+			}
+		case 21:
+			if strings.EqualFold(k, "x-opencode-session-id") {
+				rank = 6
+			}
+		case 24:
+			if strings.EqualFold(k, "x-claude-code-session-id") {
+				rank = 0
+			}
+		}
+		if !isUA && !isAffinity && (rank < 0 || rank >= bestRank) {
+			continue
+		}
 		val := ""
 		for _, v := range vals {
 			if trimmed := strings.TrimSpace(v); trimmed != "" {
@@ -1210,18 +1242,13 @@ func extractRequestHeadersFast(headers map[string][]string) parsedRequestHeaders
 		if val == "" {
 			continue
 		}
-		low := strings.ToLower(strings.TrimSpace(k))
-		switch low {
-		case "user-agent":
-			if out.userAgent == "" {
-				out.userAgent = val
-			}
-		case "x-affinity":
-			if out.xAffinity == "" {
-				out.xAffinity = val
-			}
+		if isUA && out.userAgent == "" {
+			out.userAgent = val
 		}
-		if rank, ok := sessionHeaderRank[low]; ok && rank < bestRank {
+		if isAffinity && out.xAffinity == "" {
+			out.xAffinity = val
+		}
+		if rank >= 0 && rank < bestRank {
 			if cleaned := sanitizeClientSessionID(val); cleaned != "" {
 				bestRank = rank
 				out.sessionID = cleaned
@@ -1231,24 +1258,62 @@ func extractRequestHeadersFast(headers map[string][]string) parsedRequestHeaders
 	return out
 }
 
-// looksLikeOpenAIChatBody performs a lightweight top-level shape check used only when
-// SourceFormat is omitted, avoiding destructive OpenAI Chat rewrites on non-OpenAI payloads.
+// looksLikeOpenAIChatBody performs a structural shape check used only when SourceFormat is
+// omitted, avoiding destructive OpenAI Chat rewrites on Gemini, Responses, or Claude payloads
+// (including Claude payloads without a top-level "system" field) while still allowing valid
+// OpenAI Chat requests that carry cache_control annotations.
 func looksLikeOpenAIChatBody(body []byte) bool {
 	var root map[string]json.RawMessage
 	if json.Unmarshal(body, &root) != nil || root == nil {
 		return false
 	}
-	if _, hasContents := root["contents"]; hasContents {
+	for _, nonOpenAIKey := range []string{
+		"contents", "systemInstruction", "system_instruction", // Gemini
+		"input", "instructions", // OpenAI Responses
+		"system", "thinking", "anthropic_version", "stop_sequences", "top_k", // Claude
+	} {
+		if _, exists := root[nonOpenAIKey]; exists {
+			return false
+		}
+	}
+	msgsRaw, hasMessages := root["messages"]
+	if !hasMessages {
 		return false
 	}
-	if _, hasInput := root["input"]; hasInput {
-		return false
+	if toolsRaw, hasTools := root["tools"]; hasTools && bytes.Contains(toolsRaw, []byte(`"input_schema"`)) {
+		var tools []map[string]json.RawMessage
+		if json.Unmarshal(toolsRaw, &tools) == nil {
+			for _, tool := range tools {
+				if _, hasInputSchema := tool["input_schema"]; hasInputSchema {
+					return false
+				}
+			}
+		}
 	}
-	if _, hasSystem := root["system"]; hasSystem {
-		return false
+	if bytes.Contains(msgsRaw, []byte(`"tool_use"`)) || bytes.Contains(msgsRaw, []byte(`"tool_result"`)) {
+		var msgs []struct {
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(msgsRaw, &msgs) == nil {
+			for _, msg := range msgs {
+				cTrim := bytes.TrimSpace(msg.Content)
+				if len(cTrim) == 0 || cTrim[0] != '[' {
+					continue
+				}
+				var parts []struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(cTrim, &parts) == nil {
+					for _, p := range parts {
+						if p.Type == "tool_use" || p.Type == "tool_result" {
+							return false
+						}
+					}
+				}
+			}
+		}
 	}
-	_, hasMessages := root["messages"]
-	return hasMessages
+	return true
 }
 
 func formatDeterministicUUID(domain, seed string) string {
@@ -1540,7 +1605,7 @@ func applyVibeMetadataEmulation(
 				coercedMeta[mk] = s
 			}
 		}
-		if applyDefaultExtraBody(existing, coercedMeta, sessionID, true) {
+		if applyDefaultExtraBody(existing, coercedMeta, sessionID) {
 			changed = true
 		}
 	}
@@ -1569,7 +1634,7 @@ func applyVibeMetadataEmulation(
 	if messageID != "" {
 		defaults["message_id"] = messageID
 	}
-	if applyDefaultExtraBody(existing, defaults, sessionID, true) {
+	if applyDefaultExtraBody(existing, defaults, sessionID) {
 		changed = true
 	}
 
@@ -2160,10 +2225,10 @@ func stringifyMetadataScalar(v any) (string, bool) {
 }
 
 // applyDefaultExtraBody merges default extra fields into root without overwriting existing non-empty values.
-// Nested objects (such as metadata) are recursively default-merged. When strictStringMetadata is true
-// (Vibe emulation), metadata entries are constrained to non-empty strings; otherwise generic Mistral
-// map<any> metadata preserves valid JSON types (numbers, booleans, arrays, objects) while pruning empty/null values.
-func applyDefaultExtraBody(root map[string]json.RawMessage, extra map[string]any, sessionID string, strictStringMetadata bool) bool {
+// Nested objects (such as metadata) are recursively default-merged. For "metadata", Mistral's live API
+// strictly requires non-empty string values (returning HTTP 422 on int/float/bool/list/dict/empty/null),
+// so non-string client entries are pruned and scalar extra_body.metadata defaults are stringified.
+func applyDefaultExtraBody(root map[string]json.RawMessage, extra map[string]any, sessionID string) bool {
 	changed := false
 	for key, defVal := range extra {
 		if defMap, isObj := defVal.(map[string]any); isObj {
@@ -2178,28 +2243,21 @@ func applyDefaultExtraBody(root map[string]json.RawMessage, extra map[string]any
 			if key == "metadata" {
 				if wasValidObj {
 					for mk, mv := range existing {
-						if strictStringMetadata {
-							if !isValidMistralMetadataValue(mv) {
-								delete(existing, mk)
-								objChanged = true
-							}
-						} else if isRawMissingOrEmpty(mv, true) {
+						if !isValidMistralMetadataValue(mv) {
 							delete(existing, mk)
 							objChanged = true
 						}
 					}
 				}
-				if strictStringMetadata {
-					coercedMeta := make(map[string]any, len(defMap))
-					for mk, mv := range defMap {
-						if s, ok := stringifyMetadataScalar(mv); ok {
-							coercedMeta[mk] = s
-						}
+				coercedMeta := make(map[string]any, len(defMap))
+				for mk, mv := range defMap {
+					if s, ok := stringifyMetadataScalar(mv); ok {
+						coercedMeta[mk] = s
 					}
-					defMap = coercedMeta
 				}
+				defMap = coercedMeta
 			}
-			if applyDefaultExtraBody(existing, defMap, sessionID, strictStringMetadata) {
+			if applyDefaultExtraBody(existing, defMap, sessionID) {
 				objChanged = true
 			}
 			if len(existing) == 0 {
@@ -2679,6 +2737,7 @@ func transformMessagesForModel(rawMsgs []json.RawMessage, targetModel string, cf
 		imagePartIndices []int
 		contentDirty     bool
 		cleanFast        bool
+		passthrough      bool
 		modified         bool
 	}
 	slots := make([]msgSlot, 0, len(rawMsgs))
@@ -2695,6 +2754,7 @@ func transformMessagesForModel(rawMsgs []json.RawMessage, targetModel string, cf
 		var m map[string]json.RawMessage
 		if json.Unmarshal(rm, &m) != nil || m == nil {
 			anySlow = true
+			slots = append(slots, msgSlot{raw: rm, passthrough: true})
 			continue
 		}
 		anySlow = true
@@ -2751,13 +2811,13 @@ func transformMessagesForModel(rawMsgs []json.RawMessage, targetModel string, cf
 		return candidate
 	}
 
-	changed := len(slots) != len(rawMsgs)
+	changed := false
 	kept := make([]*msgSlot, 0, len(slots))
 	totalImages := 0
 
 	for idx := range slots {
 		slot := &slots[idx]
-		if slot.cleanFast {
+		if slot.cleanFast || slot.passthrough {
 			kept = append(kept, slot)
 			continue
 		}
@@ -2980,6 +3040,9 @@ func transformMessagesForModel(rawMsgs []json.RawMessage, targetModel string, cf
 	}
 
 	for i, slot := range kept {
+		if slot.passthrough {
+			continue
+		}
 		if slot.cleanFast {
 			// A cleanFast assistant message could become the trailing message only if later messages were dropped.
 			if i == len(kept)-1 && bytes.Contains(slot.raw, []byte(`"assistant"`)) {

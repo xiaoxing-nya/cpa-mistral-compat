@@ -1785,3 +1785,87 @@ func TestAudit3_SingleEntryConsumeParallelRefreshAndGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestAudit4_GoroutinePanicRecoveryCacheEvictionAndRLockFastPath(t *testing.T) {
+	resetPluginStateForTest()
+	origCaller := hostAPICaller
+	t.Cleanup(func() {
+		hostAPICaller = origCaller
+		resetPluginStateForTest()
+	})
+
+	// 1. Panic inside refreshCredentials goroutines MUST be recovered instead of crashing host process.
+	credMu.Lock()
+	lastDiscovery = time.Time{}
+	credMu.Unlock()
+	hostAPICaller = func(method string, payload []byte) ([]byte, bool) {
+		if method == "host.auth.list" {
+			panic("simulated host callback panic in list")
+		}
+		return []byte(`{"credentials":[{"id":"survive-m","provider":"mistral","models":["survive-model"]}]}`), true
+	}
+	refreshCredentials("cb-panic", "survive-m", "", getConfig())
+	if !isMistralCredential("survive-m", "") {
+		t.Fatal("expected sibling host.auth.models result preserved after host.auth.list goroutine panic")
+	}
+
+	// Both goroutines panicking must still return cleanly and set negative backoff.
+	resetPluginStateForTest()
+	credMu.Lock()
+	lastDiscovery = time.Time{}
+	credMu.Unlock()
+	hostAPICaller = func(method string, payload []byte) ([]byte, bool) {
+		panic("simulated double panic")
+	}
+	refreshCredentials("cb-double-panic", "x", "", getConfig())
+	credMu.RLock()
+	hasBackoff := !discoveryBackoffUntil.IsZero()
+	credMu.RUnlock()
+	if !hasBackoff {
+		t.Fatal("expected negative backoff armed after both refresh goroutines panicked")
+	}
+
+	// 2. respScopeCache at capacity (512) must evict only 1 entry instead of wiping the whole cache.
+	resetPluginStateForTest()
+	cfg := getConfig()
+	for i := 0; i < 512; i++ {
+		_ = resolveResponseNormalizationScope(fmt.Sprintf("model-%03d", i), cfg)
+	}
+	snapBefore := respScopeCache.Load()
+	if snapBefore == nil || len(snapBefore.items) != 512 {
+		t.Fatalf("expected 512 cached entries before overflow, got %v", snapBefore)
+	}
+	_ = resolveResponseNormalizationScope("model-overflow-513", cfg)
+	snapAfter := respScopeCache.Load()
+	if snapAfter == nil || len(snapAfter.items) != 512 {
+		t.Fatalf("expected cache to stay at 512 entries after overflow (single-key eviction), got %d", len(snapAfter.items))
+	}
+	if _, hasNew := snapAfter.items["model-overflow-513"]; !hasNew {
+		t.Fatal("new model missing from respScopeCache after overflow")
+	}
+
+	// 3. getCrossProtoMistralTarget RLock fast path for consumed single-entry reads under concurrency.
+	resetPluginStateForTest()
+	markCrossProtoMistralTarget("claude", "mistral-large-4", "mistral-large-4", "fp-fast", "sid-fast", "", 1)
+	// First call consumes remaining (1 -> 0) under write lock.
+	info1, ok1 := getCrossProtoMistralTarget("claude", "mistral-large-4", "fp-fast")
+	if !ok1 || info1.sessionID != "sid-fast" {
+		t.Fatalf("first getCrossProtoMistralTarget failed: ok=%v info=%+v", ok1, info1)
+	}
+	// Subsequent concurrent calls hit the RLock fast path safely.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				info, ok := getCrossProtoMistralTarget("claude", "mistral-large-4", "fp-fast")
+				if !ok || info.sessionID != "sid-fast" {
+					t.Errorf("fast-path mismatch: ok=%v info=%+v", ok, info)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}

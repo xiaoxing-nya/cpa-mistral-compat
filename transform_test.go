@@ -1498,7 +1498,7 @@ func TestAudit_BudgetLevels_NestedExtraBodyArrays_AndFloatBudgets(t *testing.T) 
 		cfgRaw,
 		RequestContext{SessionID: "s123"},
 	)
-	if !chgRaw || !bytes.Contains(outRaw, []byte(`"END_s123"`)) || !bytes.Contains(outRaw, []byte(`"attempt":3`)) || !bytes.Contains(outRaw, []byte(`"ratio":1.5`)) {
+	if !chgRaw || !bytes.Contains(outRaw, []byte(`"END_s123"`)) || !bytes.Contains(outRaw, []byte(`"attempt":"3"`)) || !bytes.Contains(outRaw, []byte(`"ratio":"1.5"`)) {
 		t.Fatalf("unexpected non-Vibe nested extra_body expansion: %s", outRaw)
 	}
 }
@@ -1602,30 +1602,25 @@ func TestAudit2_SchemaFidelityServiceTierExtraBodyAndMetadata(t *testing.T) {
 		t.Fatalf("missing-type 2-key tool was not sanitized: %s", outToolNoType)
 	}
 
-	// 5. Generic metadata (EmulateVibeClient=false) preserves typed values while pruning empty/null even when extra_body={}.
+	// 5. Even with EmulateVibeClient=false and extra_body={}, non-string/empty/null metadata values
+	//    MUST be stripped because live Mistral API returns 422 on non-string or empty metadata entries.
 	cfgNoVibe := DefaultConfig()
 	cfgNoVibe.EmulateVibeClient = false
 	cfgNoVibe.ExtraBody = map[string]any{}
 	outMetaClean, chgMetaClean := TransformMistralChatRequest(
-		[]byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}],"metadata":{"count":42,"flags":[true],"nested":{"ok":false},"empty":"","nil":null}}`),
+		[]byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}],"metadata":{"ok":"yes","count":42,"flags":[true],"nested":{"ok":false},"empty":"","nil":null}}`),
 		"mistral-large-4",
 		cfgNoVibe,
 	)
 	if !chgMetaClean {
-		t.Fatal("expected empty/null metadata pruned when emulate_vibe_client=false and extra_body={}")
+		t.Fatal("expected invalid metadata pruned when emulate_vibe_client=false and extra_body={}")
 	}
 	var mClean struct {
 		Metadata map[string]json.RawMessage `json:"metadata"`
 	}
 	_ = json.Unmarshal(outMetaClean, &mClean)
-	if _, hasEmpty := mClean.Metadata["empty"]; hasEmpty {
-		t.Fatalf("empty metadata survived: %s", outMetaClean)
-	}
-	if _, hasNil := mClean.Metadata["nil"]; hasNil {
-		t.Fatalf("null metadata survived: %s", outMetaClean)
-	}
-	if string(mClean.Metadata["count"]) != "42" || string(mClean.Metadata["flags"]) != "[true]" || string(mClean.Metadata["nested"]) != `{"ok":false}` {
-		t.Fatalf("typed metadata lost under non-Vibe mode: %s", outMetaClean)
+	if len(mClean.Metadata) != 1 || string(mClean.Metadata["ok"]) != `"yes"` {
+		t.Fatalf("expected only valid non-empty string metadata retained, got: %s", outMetaClean)
 	}
 
 	// 6. Unicode whitespace-only assistant messages dropped consistently across fast and slow paths.
@@ -1740,5 +1735,116 @@ func TestAudit3_UnifiedModelProfilesEmptyFileAndSSELineScan(t *testing.T) {
 	outNoChg, chgNo := TransformMistralResponseScoped(sseNoChange, false)
 	if chgNo || !bytes.Equal(outNoChg, sseNoChange) {
 		t.Fatalf("expected untouched SSE, got chg=%v out=%q", chgNo, outNoChg)
+	}
+}
+
+func TestAudit4_PassthroughMalformedMessageClaudeGuardAndZeroAllocHeaders(t *testing.T) {
+	// 1. Unparseable / non-object messages MUST be passed through verbatim instead of silently dropped.
+	cfg := DefaultConfig()
+	cfg.EmulateVibeClient = false
+	cfg.ExtraBody = nil
+	bodyWithNonObj := []byte(`{"model":"mistral-large-4","seed":7,"messages":[{"role":"user","content":"first"},"raw-non-object",null,{"role":"user","content":"last"}]}`)
+	out, chg := TransformMistralChatRequest(bodyWithNonObj, "mistral-large-4", cfg)
+	if !chg {
+		t.Fatal("expected seed->random_seed change")
+	}
+	var parsed struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Messages) != 4 {
+		t.Fatalf("expected all 4 messages preserved (including non-object passthrough), got %d: %s", len(parsed.Messages), out)
+	}
+	if string(parsed.Messages[1]) != `"raw-non-object"` || string(parsed.Messages[2]) != `null` {
+		t.Fatalf("non-object messages altered: %q %q", parsed.Messages[1], parsed.Messages[2])
+	}
+	// When no other field needs changes, non-object message alone should not trigger unnecessary re-marshal.
+	bodyOnlyNonObj := []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"},"raw-non-object",{"role":"user","content":"next"}]}`)
+	out2, chg2 := TransformMistralChatRequest(bodyOnlyNonObj, "mistral-large-4", cfg)
+	if chg2 || !bytes.Equal(out2, bodyOnlyNonObj) {
+		t.Fatalf("expected unchanged passthrough when only non-object message present: chg=%v out=%s", chg2, out2)
+	}
+
+	// 2. looksLikeOpenAIChatBody rejects system-less Claude payloads (tool_use, tool_result, input_schema, thinking)
+	//    while preserving OpenAI Chat payloads with cache_control or literal "tool_use" text.
+	nonOpenAICases := map[string]string{
+		"claude_tool_use":     `{"model":"m","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"1","name":"f","input":{}}]}]}`,
+		"claude_tool_result":  `{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":"ok"}]}]}`,
+		"claude_input_schema": `{"model":"m","tools":[{"name":"f","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`,
+		"claude_thinking":     `{"model":"m","thinking":{"type":"enabled","budget_tokens":4096},"messages":[{"role":"user","content":"hi"}]}`,
+		"claude_stop_seq":     `{"model":"m","stop_sequences":["END"],"messages":[{"role":"user","content":"hi"}]}`,
+		"gemini_contents":     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+		"responses_input":     `{"model":"m","input":"hi"}`,
+	}
+	for name, raw := range nonOpenAICases {
+		if looksLikeOpenAIChatBody([]byte(raw)) {
+			t.Errorf("%s should NOT be classified as OpenAI Chat", name)
+		}
+	}
+	openAICases := map[string]string{
+		"openai_with_cache_control": `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]}`,
+		"openai_mentions_tool_use":  `{"model":"m","messages":[{"role":"user","content":"explain \"tool_use\" and \"tool_result\" in Claude"}]}`,
+		"openai_with_tools":         `{"model":"m","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"hi"}]}`,
+	}
+	for name, raw := range openAICases {
+		if !looksLikeOpenAIChatBody([]byte(raw)) {
+			t.Errorf("%s SHOULD be classified as OpenAI Chat", name)
+		}
+	}
+
+	// 3. extractRequestHeadersFast priority & zero allocations on realistic 20-header map.
+	hdrs := map[string][]string{
+		"Accept":              {"application/json"},
+		"Accept-Encoding":     {"gzip, deflate"},
+		"Authorization":       {"Bearer sk-test"},
+		"Content-Length":      {"4096"},
+		"Content-Type":        {"application/json"},
+		"Host":                {"api.example.com"},
+		"User-Agent":          {"custom-client/1.0"},
+		"X-Affinity":          {"affinity-id"},
+		"X-Forwarded-For":     {"10.0.0.1"},
+		"X-Request-Id":        {"req-123"},
+		"Conversation-Id":     {"conv-low-prio"},
+		"Session-Id":          {"sess-high-prio"},
+		"X-Opencode-Session":  {"oc-mid-prio"},
+		"X-Custom-Header-One": {"v1"},
+		"X-Custom-Header-Two": {"v2"},
+	}
+	parsedHdr := extractRequestHeadersFast(hdrs)
+	if parsedHdr.userAgent != "custom-client/1.0" || parsedHdr.xAffinity != "affinity-id" || parsedHdr.sessionID != "sess-high-prio" {
+		t.Fatalf("unexpected parsed headers: %+v", parsedHdr)
+	}
+	allocs := testing.AllocsPerRun(200, func() {
+		_ = extractRequestHeadersFast(hdrs)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op for extractRequestHeadersFast, got %.2f", allocs)
+	}
+}
+
+func BenchmarkExtractRequestHeadersFast(b *testing.B) {
+	hdrs := map[string][]string{
+		"Accept":              {"application/json"},
+		"Accept-Encoding":     {"gzip, deflate"},
+		"Authorization":       {"Bearer sk-test"},
+		"Content-Length":      {"4096"},
+		"Content-Type":        {"application/json"},
+		"Host":                {"api.example.com"},
+		"User-Agent":          {"custom-client/1.0"},
+		"X-Affinity":          {"affinity-id"},
+		"X-Forwarded-For":     {"10.0.0.1"},
+		"X-Request-Id":        {"req-123"},
+		"Conversation-Id":     {"conv-low-prio"},
+		"Session-Id":          {"sess-high-prio"},
+		"X-Opencode-Session":  {"oc-mid-prio"},
+		"X-Custom-Header-One": {"v1"},
+		"X-Custom-Header-Two": {"v2"},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = extractRequestHeadersFast(hdrs)
 	}
 }

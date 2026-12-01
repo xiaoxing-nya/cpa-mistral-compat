@@ -804,6 +804,16 @@ func getCrossProtoMistralTarget(fromFmt, model, fp string) (crossProtoTargetInfo
 		return crossProtoTargetInfo{}, false
 	}
 	now := time.Now()
+	// Fast path: already-consumed single live entry (e.g. paired second normalize) is read-only under RLock.
+	crossProtoMu.RLock()
+	if queue, ok := crossProtoMistralTargets[fpKey]; ok && len(queue) == 1 &&
+		queue[0].remaining == 0 && now.Sub(queue[0].ts) <= crossProtoTargetTTL {
+		entry := queue[0]
+		crossProtoMu.RUnlock()
+		return entry, true
+	}
+	crossProtoMu.RUnlock()
+
 	crossProtoMu.Lock()
 	defer crossProtoMu.Unlock()
 
@@ -952,15 +962,27 @@ func resolveResponseNormalizationScope(model string, cfg Config) responseNormali
 		}
 	}
 	scope := computeResponseNormalizationScopeLocked(model, cfg)
-	nextSize := 1
-	if snap != nil && snap.epoch == epoch && len(snap.items) < 512 {
-		nextSize = len(snap.items) + 1
-	}
-	nextItems := make(map[string]responseNormalizationScope, nextSize)
-	if snap != nil && snap.epoch == epoch && len(snap.items) < 512 {
-		for k, v := range snap.items {
-			nextItems[k] = v
+	var nextItems map[string]responseNormalizationScope
+	if snap != nil && snap.epoch == epoch {
+		if len(snap.items) < 512 {
+			nextItems = make(map[string]responseNormalizationScope, len(snap.items)+1)
+			for k, v := range snap.items {
+				nextItems[k] = v
+			}
+		} else {
+			// At capacity (512): evict one arbitrary existing entry instead of wiping the whole cache.
+			nextItems = make(map[string]responseNormalizationScope, len(snap.items))
+			evicted := false
+			for k, v := range snap.items {
+				if !evicted && k != model {
+					evicted = true
+					continue
+				}
+				nextItems[k] = v
+			}
 		}
+	} else {
+		nextItems = make(map[string]responseNormalizationScope, 1)
 	}
 	nextItems[model] = scope
 	respScopeCache.Store(&respScopeCacheSnapshot{epoch: epoch, items: nextItems})
@@ -1356,10 +1378,12 @@ func refreshCredentials(callbackID, unseenID1, unseenID2 string, cfg Config) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer func() { _ = recover() }()
 		listRaw, listCallOK = caller("host.auth.list", reqBody)
 	}()
 	go func() {
 		defer wg.Done()
+		defer func() { _ = recover() }()
 		modelsRaw, modelsCallOK = caller("host.auth.models", reqBody)
 	}()
 	wg.Wait()
