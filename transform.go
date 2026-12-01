@@ -39,9 +39,10 @@ type Config struct {
 
 // RequestContext carries per-request metadata (resolved session / parent session IDs) for Vibe emulation & template expansion.
 type RequestContext struct {
-	SessionID         string
-	FallbackSessionID string
-	ParentSessionID   string
+	SessionID           string
+	SessionFromClaudeID bool // true when SessionID came from X-Claude-Code-Session-Id (outranks body Claude metadata.user_id)
+	FallbackSessionID   string
+	ParentSessionID     string
 }
 
 var canonicalUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -1059,9 +1060,14 @@ func transformMistralChatRequestDetailed(body []byte, envelopeModel string, cfg 
 		return body, false, ""
 	}
 
-	// Capture body-level session ID BEFORE forbidden-field stripping removes "conversation" or Vibe scrubs "metadata.user_id".
-	var preStripBodySID string
-	if rctx.SessionID == "" {
+	// Capture body-level session IDs BEFORE forbidden-field stripping removes "conversation" or Vibe scrubs "metadata.user_id".
+	// Per CPA host priority (sdk/cliproxy/session/info.go), Claude metadata.user_id outranks generic headers
+	// (only X-Claude-Code-Session-Id ranks above it).
+	var preStripClaudeSID, preStripBodySID string
+	if !rctx.SessionFromClaudeID {
+		preStripClaudeSID = extractClaudeMetadataSessionFromRoot(root)
+	}
+	if rctx.SessionID == "" && preStripClaudeSID == "" {
 		preStripBodySID = extractSessionIDFromRoot(root)
 	}
 
@@ -1095,12 +1101,20 @@ func transformMistralChatRequestDetailed(body []byte, envelopeModel string, cfg 
 		}
 	}
 
-	// 7. Resolve session identity, apply official Vibe metadata emulation, and merge extra_body defaults.
+	// 7. Resolve session identity, normalize existing prompt_cache_key, apply Vibe metadata, and merge extra_body.
 	sessionID := ""
 	parentSessionID := ""
 	needSession := cfg.EmulateVibeClient || (len(cfg.ExtraBody) > 0 && extraBodyNeedsSessionID(cfg.ExtraBody))
 	if needSession {
-		sessionID = sanitizeClientSessionID(rctx.SessionID)
+		if rctx.SessionFromClaudeID {
+			sessionID = sanitizeClientSessionID(rctx.SessionID)
+		}
+		if sessionID == "" {
+			sessionID = sanitizeClientSessionID(preStripClaudeSID)
+		}
+		if sessionID == "" {
+			sessionID = sanitizeClientSessionID(rctx.SessionID)
+		}
 		if sessionID == "" {
 			sessionID = sanitizeClientSessionID(preStripBodySID)
 		}
@@ -1114,6 +1128,28 @@ func transformMistralChatRequestDetailed(body []byte, envelopeModel string, cfg 
 		if cfg.EmulateVibeClient {
 			sessionID = NormalizeToVibeUUID(sessionID)
 			parentSessionID = NormalizeToVibeUUID(parentSessionID)
+		}
+	}
+
+	// Normalize any client-supplied prompt_cache_key:
+	//  - Under Vibe emulation, align to the resolved canonical 36-char Vibe session UUID so
+	//    prompt_cache_key, X-Affinity, and metadata.session_id stay strictly identical across
+	//    same-protocol and cross-protocol paths (even when a higher-priority session header exists).
+	//  - Without Vibe emulation, keep client keys verbatim up to 64 chars and hash overlong (>64) keys.
+	if pckRaw, hasPCK := root["prompt_cache_key"]; hasPCK {
+		if existingPCK := jsonStringValuePreserveCase(pckRaw); existingPCK != "" {
+			targetPCK := ""
+			if cfg.EmulateVibeClient && sessionID != "" {
+				targetPCK = sessionID
+			} else {
+				targetPCK = normalizePromptCacheKeyValue(existingPCK, cfg.EmulateVibeClient)
+			}
+			if targetPCK != "" && targetPCK != existingPCK {
+				if enc, err := marshalNoEscape(targetPCK); err == nil {
+					root["prompt_cache_key"] = enc
+					changed = true
+				}
+			}
 		}
 	}
 
@@ -1173,56 +1209,91 @@ var (
 )
 
 type parsedRequestHeaders struct {
-	userAgent string
-	xAffinity string
-	sessionID string
+	userAgent           string
+	xAffinity           string
+	sessionID           string
+	sessionFromClaudeID bool
 }
 
 // extractRequestHeadersFast scans inbound headers in a single zero-allocation pass (length-gated
-// EqualFold) to extract User-Agent, X-Affinity, and the highest-priority session ID.
-// Session header priority order:
+// EqualFold) to extract User-Agent, X-Affinity, and the highest-priority session ID aligned with
+// CPA host priority (sdk/cliproxy/session/info.go):
 //
-//	0: x-claude-code-session-id, 1: session-id, 2: session_id, 3: x-session-id,
-//	4: x-affinity, 5: x-opencode-session, 6: x-opencode-session-id, 7: conversation-id.
+//	 0: x-claude-code-session-id
+//	 1: session-id             2: session_id
+//	 3: x-http-session-id      4: x-session-id
+//	 5: x-session-affinity     6: x-slot-session-id
+//	 7: x-task-id              8: x-task_id
+//	 9: x-conversation-id     10: x-thread-id
+//	11: x-client-request-id   12: x-affinity
+//	13: x-opencode-session    14: x-opencode-session-id
+//	15: conversation-id
 func extractRequestHeadersFast(headers map[string][]string) parsedRequestHeaders {
 	var out parsedRequestHeaders
 	if len(headers) == 0 {
 		return out
 	}
-	bestRank := 8
+	bestRank := 16
 	for rawKey, vals := range headers {
 		k := strings.TrimSpace(rawKey)
 		rank := -1
 		isUA := false
 		isAffinity := false
 		switch len(k) {
+		case 9:
+			switch {
+			case strings.EqualFold(k, "x-task-id"):
+				rank = 7
+			case strings.EqualFold(k, "x-task_id"):
+				rank = 8
+			}
 		case 10:
 			switch {
 			case strings.EqualFold(k, "user-agent"):
 				isUA = true
 			case strings.EqualFold(k, "x-affinity"):
 				isAffinity = true
-				rank = 4
+				rank = 12
 			case strings.EqualFold(k, "session-id"):
 				rank = 1
 			case strings.EqualFold(k, "session_id"):
 				rank = 2
 			}
+		case 11:
+			if strings.EqualFold(k, "x-thread-id") {
+				rank = 10
+			}
 		case 12:
 			if strings.EqualFold(k, "x-session-id") {
-				rank = 3
+				rank = 4
 			}
 		case 15:
 			if strings.EqualFold(k, "conversation-id") {
-				rank = 7
+				rank = 15
+			}
+		case 17:
+			switch {
+			case strings.EqualFold(k, "x-http-session-id"):
+				rank = 3
+			case strings.EqualFold(k, "x-slot-session-id"):
+				rank = 6
+			case strings.EqualFold(k, "x-conversation-id"):
+				rank = 9
 			}
 		case 18:
-			if strings.EqualFold(k, "x-opencode-session") {
+			switch {
+			case strings.EqualFold(k, "x-session-affinity"):
 				rank = 5
+			case strings.EqualFold(k, "x-opencode-session"):
+				rank = 13
+			}
+		case 19:
+			if strings.EqualFold(k, "x-client-request-id") {
+				rank = 11
 			}
 		case 21:
 			if strings.EqualFold(k, "x-opencode-session-id") {
-				rank = 6
+				rank = 14
 			}
 		case 24:
 			if strings.EqualFold(k, "x-claude-code-session-id") {
@@ -1252,6 +1323,7 @@ func extractRequestHeadersFast(headers map[string][]string) parsedRequestHeaders
 			if cleaned := sanitizeClientSessionID(val); cleaned != "" {
 				bestRank = rank
 				out.sessionID = cleaned
+				out.sessionFromClaudeID = rank == 0
 			}
 		}
 	}
@@ -1388,12 +1460,137 @@ func extractClaudeMetadataSessionID(userID string) string {
 	return ""
 }
 
+func normalizePromptCacheKeyValue(raw string, emulateVibe bool) string {
+	s := sanitizeClientSessionID(raw)
+	if s == "" {
+		return ""
+	}
+	if emulateVibe {
+		return NormalizeToVibeUUID(s)
+	}
+	return s
+}
+
+// normalizeSourcePromptCacheKey rewrites an existing top-level prompt_cache_key inside a cross-protocol
+// source payload (e.g. OpenAI Responses) in-place during request.intercept_after. This keeps CPA's
+// post-normalize support-prompt-cache-key pass (which reads req.Payload's prompt_cache_key) aligned
+// with the plugin's X-Affinity header and metadata.session_id.
+func normalizeSourcePromptCacheKey(body []byte, emulateVibe bool, resolvedSessionID string) ([]byte, bool) {
+	if len(body) == 0 || !bytes.Contains(body, []byte(`"prompt_cache_key"`)) {
+		return body, false
+	}
+	var root map[string]json.RawMessage
+	if json.Unmarshal(body, &root) != nil || root == nil {
+		return body, false
+	}
+	pckRaw, hasPCK := root["prompt_cache_key"]
+	if !hasPCK {
+		return body, false
+	}
+	existing := jsonStringValuePreserveCase(pckRaw)
+	if existing == "" {
+		return body, false
+	}
+	norm := ""
+	if emulateVibe && resolvedSessionID != "" {
+		norm = NormalizeToVibeUUID(resolvedSessionID)
+	} else {
+		norm = normalizePromptCacheKeyValue(existing, emulateVibe)
+	}
+	if norm == "" || norm == existing {
+		return body, false
+	}
+	enc, err := marshalNoEscape(norm)
+	if err != nil {
+		return body, false
+	}
+	root["prompt_cache_key"] = enc
+	out, err := marshalNoEscape(root)
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
+
+func extractClaudeMetadataSessionFromRoot(root map[string]json.RawMessage) string {
+	if len(root) == 0 {
+		return ""
+	}
+	if metaRaw, ok := root["metadata"]; ok {
+		var meta map[string]json.RawMessage
+		if json.Unmarshal(metaRaw, &meta) == nil && meta != nil {
+			if uid := jsonStringValuePreserveCase(meta["user_id"]); uid != "" {
+				if sid := extractClaudeMetadataSessionID(uid); sid != "" {
+					return sid
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// extractSessionIDFromRoot extracts body-level session identity aligned with CPA host priority
+// (sdk/cliproxy/session/info.go):
+//  1. Claude metadata.user_id session
+//  2. thread_id / threadId / metadata.thread_id
+//  3. session_id / sessionId / sessionID / metadata.session_id / metadata.sessionId / metadata.sessionID
+//  4. task_id / taskId / metadata.task_id
+//  5. prompt_cache_key / promptCacheKey
+//  6. conversation / conversation.id
+//  7. conversation_id / chat_id
 func extractSessionIDFromRoot(root map[string]json.RawMessage) string {
 	if len(root) == 0 {
 		return ""
 	}
-	if pck := jsonStringValuePreserveCase(root["prompt_cache_key"]); pck != "" {
-		return pck
+	var meta map[string]json.RawMessage
+	if metaRaw, ok := root["metadata"]; ok {
+		_ = json.Unmarshal(metaRaw, &meta)
+	}
+	if meta != nil {
+		if uid := jsonStringValuePreserveCase(meta["user_id"]); uid != "" {
+			if sid := extractClaudeMetadataSessionID(uid); sid != "" {
+				return sid
+			}
+		}
+	}
+	for _, k := range []string{"thread_id", "threadId"} {
+		if v := jsonStringValuePreserveCase(root[k]); v != "" {
+			return v
+		}
+	}
+	if meta != nil {
+		if v := jsonStringValuePreserveCase(meta["thread_id"]); v != "" {
+			return v
+		}
+	}
+	for _, k := range []string{"session_id", "sessionId", "sessionID"} {
+		if v := jsonStringValuePreserveCase(root[k]); v != "" {
+			return v
+		}
+	}
+	if meta != nil {
+		for _, k := range []string{"session_id", "sessionId", "sessionID"} {
+			if v := jsonStringValuePreserveCase(meta[k]); v != "" {
+				return v
+			}
+		}
+	}
+	for _, k := range []string{"task_id", "taskId"} {
+		if v := jsonStringValuePreserveCase(root[k]); v != "" {
+			return v
+		}
+	}
+	if meta != nil {
+		for _, k := range []string{"task_id", "taskId"} {
+			if v := jsonStringValuePreserveCase(meta[k]); v != "" {
+				return v
+			}
+		}
+	}
+	for _, k := range []string{"prompt_cache_key", "promptCacheKey"} {
+		if pck := jsonStringValuePreserveCase(root[k]); pck != "" {
+			return pck
+		}
 	}
 	if convRaw, ok := root["conversation"]; ok {
 		if conv := jsonStringValuePreserveCase(convRaw); conv != "" {
@@ -1406,31 +1603,23 @@ func extractSessionIDFromRoot(root map[string]json.RawMessage) string {
 			return strings.TrimSpace(convObj.ID)
 		}
 	}
-	if metaRaw, ok := root["metadata"]; ok {
-		var meta map[string]json.RawMessage
-		if json.Unmarshal(metaRaw, &meta) == nil && meta != nil {
-			if sid := jsonStringValuePreserveCase(meta["session_id"]); sid != "" {
-				return sid
-			}
-			if uid := jsonStringValuePreserveCase(meta["user_id"]); uid != "" {
-				if sid := extractClaudeMetadataSessionID(uid); sid != "" {
-					return sid
-				}
-			}
+	for _, k := range []string{"conversation_id", "chat_id"} {
+		if v := jsonStringValuePreserveCase(root[k]); v != "" {
+			return v
 		}
 	}
 	return ""
 }
 
-func extractSessionIDFromBody(body []byte) string {
+func extractBodySessionIDs(body []byte) (claudeSID string, bodySID string) {
 	if len(body) == 0 {
-		return ""
+		return "", ""
 	}
 	var root map[string]json.RawMessage
 	if json.Unmarshal(body, &root) != nil || root == nil {
-		return ""
+		return "", ""
 	}
-	return extractSessionIDFromRoot(root)
+	return extractClaudeMetadataSessionFromRoot(root), extractSessionIDFromRoot(root)
 }
 
 func extractSessionIDFromHeaders(headers map[string][]string) string {
@@ -1472,10 +1661,20 @@ func extractSessionIDFromHostMetadata(meta map[string]any) string {
 }
 
 func extractSessionIDFromRequest(headers map[string][]string, meta map[string]any, body []byte) string {
-	if sid := extractSessionIDFromHeaders(headers); sid != "" {
-		return sid
+	parsed := extractRequestHeadersFast(headers)
+	if parsed.sessionFromClaudeID && parsed.sessionID != "" {
+		return parsed.sessionID
 	}
-	if bodySID := extractSessionIDFromBody(body); bodySID != "" {
+	claudeSID, bodySID := extractBodySessionIDs(body)
+	if claudeSID != "" {
+		if cleaned := sanitizeClientSessionID(claudeSID); cleaned != "" {
+			return cleaned
+		}
+	}
+	if parsed.sessionID != "" {
+		return parsed.sessionID
+	}
+	if bodySID != "" {
 		if cleaned := sanitizeClientSessionID(bodySID); cleaned != "" {
 			return cleaned
 		}

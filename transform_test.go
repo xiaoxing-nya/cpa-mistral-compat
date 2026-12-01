@@ -1848,3 +1848,91 @@ func BenchmarkExtractRequestHeadersFast(b *testing.B) {
 		_ = extractRequestHeadersFast(hdrs)
 	}
 }
+
+func TestAudit5_SessionPriorityAlignmentAndOverlongPromptCacheKey(t *testing.T) {
+	// 1. Body priority matches CPA host: metadata.session_id / session_id / sessionId outrank prompt_cache_key.
+	bodyMetaVsPCK := []byte(`{"prompt_cache_key":"pck-lower","metadata":{"session_id":"meta-higher"}}`)
+	if got := extractSessionIDFromRequest(nil, nil, bodyMetaVsPCK); got != "meta-higher" {
+		t.Fatalf("metadata.session_id should outrank prompt_cache_key, got %q", got)
+	}
+	bodyTopSID := []byte(`{"sessionId":"camel-sid","prompt_cache_key":"pck-lower"}`)
+	if got := extractSessionIDFromRequest(nil, nil, bodyTopSID); got != "camel-sid" {
+		t.Fatalf("top-level sessionId should outrank prompt_cache_key, got %q", got)
+	}
+	bodySnakeSID := []byte(`{"session_id":"snake-sid","metadata":{"session_id":"meta-sid"}}`)
+	if got := extractSessionIDFromRequest(nil, nil, bodySnakeSID); got != "snake-sid" {
+		t.Fatalf("top-level session_id should outrank metadata.session_id, got %q", got)
+	}
+	// Claude metadata.user_id outranks generic headers (Session-Id / X-Session-Affinity / X-Client-Request-Id),
+	// while X-Claude-Code-Session-Id outranks Claude metadata.user_id.
+	claudeBody := []byte(`{"metadata":{"user_id":"{\"session_id\":\"claude-body-1\"}"}}`)
+	if got := extractSessionIDFromRequest(map[string][]string{"X-Session-Affinity": {"aff-1"}}, nil, claudeBody); got != "claude-body-1" {
+		t.Fatalf("Claude metadata.user_id should outrank X-Session-Affinity, got %q", got)
+	}
+	if got := extractSessionIDFromRequest(map[string][]string{"X-Claude-Code-Session-Id": {"claude-hdr-0"}}, nil, claudeBody); got != "claude-hdr-0" {
+		t.Fatalf("X-Claude-Code-Session-Id should outrank Claude metadata.user_id, got %q", got)
+	}
+	// Header ordering aligned with CPA info.go: X-Session-Affinity > X-Client-Request-Id.
+	if got := extractSessionIDFromRequest(map[string][]string{
+		"X-Client-Request-Id": {"creq-1"},
+		"X-Session-Affinity":  {"aff-1"},
+	}, nil, nil); got != "aff-1" {
+		t.Fatalf("X-Session-Affinity should outrank X-Client-Request-Id, got %q", got)
+	}
+
+	// 2. Overlong (>64 char) client-supplied prompt_cache_key is consistently hashed in both Vibe & non-Vibe modes.
+	overlong := strings.Repeat("k", 96)
+	rawOverlong := []byte(`{"model":"mistral-large-4","prompt_cache_key":"` + overlong + `","messages":[{"role":"user","content":"hi"}]}`)
+
+	cfgNoVibe := DefaultConfig()
+	cfgNoVibe.EmulateVibeClient = false
+	cfgNoVibe.ExtraBody = map[string]any{}
+	outNoVibe, chgNoVibe := TransformMistralChatRequest(rawOverlong, "mistral-large-4", cfgNoVibe)
+	if !chgNoVibe {
+		t.Fatal("expected overlong prompt_cache_key hashed even with emulate_vibe_client=false")
+	}
+	var parsedNoVibe map[string]any
+	_ = json.Unmarshal(outNoVibe, &parsedNoVibe)
+	wantHashed := sanitizeClientSessionID(overlong)
+	if parsedNoVibe["prompt_cache_key"] != wantHashed || len(wantHashed) != 36 {
+		t.Fatalf("non-Vibe overlong prompt_cache_key = %v, want 36-char hash %q", parsedNoVibe["prompt_cache_key"], wantHashed)
+	}
+
+	// Under Vibe emulation, overlong prompt_cache_key matches NormalizeToVibeUUID(sanitizeClientSessionID(overlong))
+	// and equals metadata.session_id.
+	outVibe, chgVibe := TransformMistralChatRequest(rawOverlong, "mistral-large-4", DefaultConfig())
+	if !chgVibe {
+		t.Fatal("expected Vibe transform change")
+	}
+	var parsedVibe map[string]any
+	_ = json.Unmarshal(outVibe, &parsedVibe)
+	metaVibe, _ := parsedVibe["metadata"].(map[string]any)
+	wantVibeOverlong := NormalizeToVibeUUID(wantHashed)
+	if parsedVibe["prompt_cache_key"] != wantVibeOverlong || metaVibe["session_id"] != wantVibeOverlong {
+		t.Fatalf("Vibe overlong key mismatch: pck=%v meta.sid=%v want=%q", parsedVibe["prompt_cache_key"], metaVibe["session_id"], wantVibeOverlong)
+	}
+
+	// 3. Verify extractRequestHeadersFast stays 0 allocs/op after adding CPA host headers.
+	hdrs := map[string][]string{
+		"Accept":              {"application/json"},
+		"Authorization":       {"Bearer sk-test"},
+		"User-Agent":          {"custom-client/1.0"},
+		"X-Affinity":          {"affinity-id"},
+		"X-Session-Affinity":  {"opencode-aff"},
+		"X-Client-Request-Id": {"pi-creq"},
+		"X-Http-Session-Id":   {"agy-http"},
+		"X-Slot-Session-Id":   {"pi-slot"},
+		"X-Task-Id":           {"task-1"},
+		"X-Conversation-Id":   {"conv-1"},
+		"X-Thread-Id":         {"thread-1"},
+	}
+	if got := extractRequestHeadersFast(hdrs); got.sessionID != "agy-http" {
+		t.Fatalf("expected X-Http-Session-Id highest among provided headers, got %+v", got)
+	}
+	allocs := testing.AllocsPerRun(200, func() {
+		_ = extractRequestHeadersFast(hdrs)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op for extractRequestHeadersFast, got %.2f", allocs)
+	}
+}

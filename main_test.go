@@ -1869,3 +1869,137 @@ func TestAudit4_GoroutinePanicRecoveryCacheEvictionAndRLockFastPath(t *testing.T
 	}
 	wg.Wait()
 }
+
+func TestAudit5_PromptCacheKeySyncResponsesAndHostSessionPriority(t *testing.T) {
+	resetPluginStateForTest()
+	t.Cleanup(resetPluginStateForTest)
+	credMu.Lock()
+	mistralCredIDs["m"] = true
+	knownCredIDs["m"] = true
+	credMu.Unlock()
+
+	// 1. Responses cross-protocol request with non-UUID prompt_cache_key:
+	//    request.intercept_after MUST rewrite source req.Payload's prompt_cache_key to the normalized
+	//    Vibe UUID so CPA's post-normalize support-prompt-cache-key reads the exact same UUID as
+	//    X-Affinity and metadata.session_id.
+	respSrc := []byte(`{"model":"zai-glm-5-3","prompt_cache_key":"resp-explicit-key-77","input":"hi sync"}`)
+	wantUUID := NormalizeToVibeUUID("resp-explicit-key-77")
+	iaEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai-response",
+		"ToFormat":       "openai",
+		"Model":          "zai-glm-5-3",
+		"RequestedModel": "zai-glm-5-3",
+		"Body":           respSrc,
+		"Metadata":       map[string]any{"selected_auth_id": "m"},
+	})
+	var iaResp requestInterceptResp
+	_ = json.Unmarshal(iaEnv.Result, &iaResp)
+	if len(iaResp.Body) == 0 {
+		t.Fatal("expected intercept_after to rewrite Responses source prompt_cache_key to Vibe UUID")
+	}
+	var rewrittenSrc map[string]any
+	_ = json.Unmarshal(iaResp.Body, &rewrittenSrc)
+	if rewrittenSrc["prompt_cache_key"] != wantUUID {
+		t.Fatalf("source prompt_cache_key = %v, want %q", rewrittenSrc["prompt_cache_key"], wantUUID)
+	}
+	if len(iaResp.Headers["X-Affinity"]) == 0 || iaResp.Headers["X-Affinity"][0] != wantUUID {
+		t.Fatalf("X-Affinity = %v, want %q", iaResp.Headers["X-Affinity"], wantUUID)
+	}
+	// Because intercept_after mutated Body, CPA's TranslateRequestPair calls request.normalize twice
+	// (original + working); verify BOTH normalize calls produce the exact same UUID.
+	translated := []byte(`{"model":"zai-glm-5-3","messages":[{"role":"user","content":"hi sync"}]}`)
+	for pass := 1; pass <= 2; pass++ {
+		normEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
+			"FromFormat": "openai-response", "ToFormat": "openai", "Model": "zai-glm-5-3", "Body": translated,
+		})
+		var pr payloadResp
+		_ = json.Unmarshal(normEnv.Result, &pr)
+		var out map[string]any
+		_ = json.Unmarshal(pr.Body, &out)
+		meta, _ := out["metadata"].(map[string]any)
+		if out["prompt_cache_key"] != wantUUID || meta["session_id"] != wantUUID {
+			t.Fatalf("pass %d mismatch: prompt_cache_key=%v metadata.session_id=%v want=%q", pass, out["prompt_cache_key"], meta["session_id"], wantUUID)
+		}
+	}
+
+	// 2. Same-protocol OpenAI with non-UUID prompt_cache_key under Vibe emulation:
+	//    prompt_cache_key, X-Affinity, and metadata.session_id MUST all equal NormalizeToVibeUUID("client-key-99").
+	sameBody := []byte(`{"model":"mistral-large-4","prompt_cache_key":"client-key-99","messages":[{"role":"user","content":"hi"}]}`)
+	wantSameUUID := NormalizeToVibeUUID("client-key-99")
+	sameEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Body":           sameBody,
+		"Metadata":       map[string]any{"selected_auth_id": "m"},
+	})
+	var sameResp requestInterceptResp
+	_ = json.Unmarshal(sameEnv.Result, &sameResp)
+	var sameOut map[string]any
+	_ = json.Unmarshal(sameResp.Body, &sameOut)
+	sameMeta, _ := sameOut["metadata"].(map[string]any)
+	if sameOut["prompt_cache_key"] != wantSameUUID || sameMeta["session_id"] != wantSameUUID ||
+		len(sameResp.Headers["X-Affinity"]) == 0 || sameResp.Headers["X-Affinity"][0] != wantSameUUID {
+		t.Fatalf("same-protocol Vibe UUID mismatch: pck=%v meta.sid=%v x-aff=%v want=%q",
+			sameOut["prompt_cache_key"], sameMeta["session_id"], sameResp.Headers["X-Affinity"], wantSameUUID)
+	}
+
+	// 3. Same-protocol OpenAI with X-Session-Affinity & X-Client-Request-Id (aligned with CPA host headers).
+	for hdrName, hdrVal := range map[string]string{
+		"X-Session-Affinity":  "opencode-aff-123",
+		"X-Client-Request-Id": "pi-req-456",
+		"X-Http-Session-Id":   "agy-http-789",
+	} {
+		want := NormalizeToVibeUUID(hdrVal)
+		env := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+			"SourceFormat": "openai", "ToFormat": "openai", "Model": "mistral-large-4",
+			"Headers":  map[string][]string{hdrName: {hdrVal}},
+			"Body":     []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
+			"Metadata": map[string]any{"selected_auth_id": "m"},
+		})
+		var ir requestInterceptResp
+		_ = json.Unmarshal(env.Result, &ir)
+		var out map[string]any
+		_ = json.Unmarshal(ir.Body, &out)
+		if out["prompt_cache_key"] != want || len(ir.Headers["X-Affinity"]) == 0 || ir.Headers["X-Affinity"][0] != want {
+			t.Fatalf("header %s=%s not aligned: pck=%v x-aff=%v want=%q", hdrName, hdrVal, out["prompt_cache_key"], ir.Headers["X-Affinity"], want)
+		}
+	}
+
+	// 4. Same-protocol Claude metadata.user_id outranks generic headers (e.g. X-Client-Request-Id),
+	//    matching CPA sdk/cliproxy/session/info.go priority.
+	claudeMetaBody := []byte(`{"model":"mistral-large-4","metadata":{"user_id":"{\"session_id\":\"claude-meta-wins\"}"},"messages":[{"role":"user","content":"hi"}]}`)
+	wantClaude := NormalizeToVibeUUID("claude-meta-wins")
+	envC := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "openai", "ToFormat": "openai", "Model": "mistral-large-4",
+		"Headers":  map[string][]string{"X-Client-Request-Id": {"generic-loses"}},
+		"Body":     claudeMetaBody,
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	var irC requestInterceptResp
+	_ = json.Unmarshal(envC.Result, &irC)
+	var outC map[string]any
+	_ = json.Unmarshal(irC.Body, &outC)
+	if outC["prompt_cache_key"] != wantClaude || len(irC.Headers["X-Affinity"]) == 0 || irC.Headers["X-Affinity"][0] != wantClaude {
+		t.Fatalf("Claude metadata.user_id did not outrank generic header: pck=%v x-aff=%v want=%q", outC["prompt_cache_key"], irC.Headers["X-Affinity"], wantClaude)
+	}
+
+	// 5. Responses with BOTH X-Session-Affinity AND lower-priority prompt_cache_key:
+	//    source prompt_cache_key is rewritten to X-Session-Affinity's Vibe UUID so support-prompt-cache-key
+	//    matches X-Affinity and metadata.session_id identically.
+	wantAff := NormalizeToVibeUUID("opencode-session-priority")
+	iaEnv5 := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "openai-response", "ToFormat": "openai", "Model": "zai-glm-5-3", "RequestedModel": "zai-glm-5-3",
+		"Headers":  map[string][]string{"X-Session-Affinity": {"opencode-session-priority"}},
+		"Body":     []byte(`{"model":"zai-glm-5-3","prompt_cache_key":"lower-pck","input":"priority sync"}`),
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	var iaResp5 requestInterceptResp
+	_ = json.Unmarshal(iaEnv5.Result, &iaResp5)
+	var src5 map[string]any
+	_ = json.Unmarshal(iaResp5.Body, &src5)
+	if src5["prompt_cache_key"] != wantAff || len(iaResp5.Headers["X-Affinity"]) == 0 || iaResp5.Headers["X-Affinity"][0] != wantAff {
+		t.Fatalf("Responses source prompt_cache_key did not sync with higher-priority header: src=%v x-aff=%v want=%q", src5["prompt_cache_key"], iaResp5.Headers["X-Affinity"], wantAff)
+	}
+}

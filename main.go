@@ -1095,9 +1095,10 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 					model = req.RequestedModel
 				}
 				out, changed, derivedSID := transformMistralChatRequestDetailed(reqBody, model, cfg, RequestContext{
-					SessionID:         headerSID,
-					FallbackSessionID: metaSID,
-					ParentSessionID:   parentSessionID,
+					SessionID:           headerSID,
+					SessionFromClaudeID: parsedHdrs.sessionFromClaudeID,
+					FallbackSessionID:   metaSID,
+					ParentSessionID:     parentSessionID,
 				})
 				if changed {
 					outBody = out
@@ -1126,11 +1127,19 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 		}
 
 		// Cross-protocol request (claude / openai-response / gemini -> openai):
-		// extract session/fingerprint, strip unsupported source thinking before ApplyRequestThinkingDoc,
-		// emulate official Vibe headers, and record the exact fingerprinted target for request.normalize.
-		sessionID := parsedHdrs.sessionID
-		if sessionID == "" {
-			if bodySID := extractSessionIDFromBody(reqBody); bodySID != "" {
+		// extract session/fingerprint aligned with CPA host priority, strip unsupported source thinking,
+		// normalize source prompt_cache_key (so CPA's support-prompt-cache-key stays consistent with
+		// X-Affinity and metadata.session_id), emulate Vibe headers, and record exact target for request.normalize.
+		sessionID := ""
+		if parsedHdrs.sessionFromClaudeID && parsedHdrs.sessionID != "" {
+			sessionID = parsedHdrs.sessionID
+		} else {
+			claudeSID, bodySID := extractBodySessionIDs(reqBody)
+			if claudeSID != "" {
+				sessionID = sanitizeClientSessionID(claudeSID)
+			} else if parsedHdrs.sessionID != "" {
+				sessionID = parsedHdrs.sessionID
+			} else if bodySID != "" {
 				sessionID = sanitizeClientSessionID(bodySID)
 			}
 		}
@@ -1158,8 +1167,14 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 			setRespHeader("X-Affinity", rootUUID)
 		}
 		var outBody []byte
-		if len(reqBody) > 0 {
-			if out, changed := StripUnsupportedSourceThinking(reqBody, srcFmt, req.Model, req.RequestedModel); changed {
+		workingBody := reqBody
+		if len(workingBody) > 0 {
+			if out, changed := StripUnsupportedSourceThinking(workingBody, srcFmt, req.Model, req.RequestedModel); changed {
+				workingBody = out
+				outBody = out
+			}
+			if out, changed := normalizeSourcePromptCacheKey(workingBody, cfg.EmulateVibeClient, sessionID); changed {
+				workingBody = out
 				outBody = out
 			}
 		}
