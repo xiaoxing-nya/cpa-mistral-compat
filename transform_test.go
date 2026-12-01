@@ -150,14 +150,15 @@ func TestTransformMistralChatRequest_UnsupportedReasoningEffortUsesUpstreamDefau
 		t.Run(tt.name, func(t *testing.T) {
 			raw, err := json.Marshal(map[string]any{
 				"model": tt.model, "reasoning_effort": tt.effort,
-				"metadata":         map[string]any{"call_source": "vibe_code"},
-				"prompt_cache_key": "sess-existing",
-				"messages":         []any{map[string]any{"role": "user", "content": "hi"}},
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			out, changed := TransformMistralChatRequest(raw, tt.envelopeModel, DefaultConfig())
+			wireCfg := DefaultConfig()
+			wireCfg.EmulateVibeClient = false
+			wireCfg.ExtraBody = nil
+			out, changed := TransformMistralChatRequest(raw, tt.envelopeModel, wireCfg)
 			var got map[string]any
 			if err := json.Unmarshal(out, &got); err != nil {
 				t.Fatalf("unmarshal output: %v", err)
@@ -563,13 +564,26 @@ func TestTransformMistralChatRequest_SanitizesRealWorld422Hazards(t *testing.T) 
 		t.Fatal(err)
 	}
 	for _, mustDrop := range []string{
-		"max_completion_tokens", "stream_options", "response_format", "parallel_tool_calls",
+		"max_completion_tokens", "stream_options", "response_format",
 		"tool_choice", "service_tier", "truncation", "background", "previous_response_id",
 		"max_output_tokens", "instructions", "include", "conversation", "prompt", "input", "text",
 	} {
 		if _, exists := got[mustDrop]; exists {
 			t.Fatalf("expected %q removed, out=%s", mustDrop, out)
 		}
+	}
+	// With default EmulateVibeClient=true and non-empty tools, parallel_tool_calls:null is replaced with true.
+	if got["parallel_tool_calls"] != true {
+		t.Fatalf("expected parallel_tool_calls coerced to true when tools exist under Vibe emulation, out=%s", out)
+	}
+	// With EmulateVibeClient=false, parallel_tool_calls:null must be dropped completely.
+	noEmu := DefaultConfig()
+	noEmu.EmulateVibeClient = false
+	outNoEmu, _ := TransformMistralChatRequest(raw, "zai-glm-5-3", noEmu)
+	var gotNoEmu map[string]any
+	_ = json.Unmarshal(outNoEmu, &gotNoEmu)
+	if _, exists := gotNoEmu["parallel_tool_calls"]; exists {
+		t.Fatalf("expected parallel_tool_calls:null removed when EmulateVibeClient=false, out=%s", outNoEmu)
 	}
 	if _, hasAudio := got["audio"]; !hasAudio {
 		t.Fatalf("expected valid Mistral audio field preserved, out=%s", out)
@@ -877,8 +891,11 @@ func TestTransformMistralChatRequest_OutputTextEmptyToolsAndDisabledPromptMode(t
 	}
 
 	// 2. Reasoning-capable model without reasoning_effort keeps prompt_mode
-	raw2 := []byte(`{"model":"mistral-large-4","prompt_mode":"reasoning","metadata":{"call_source":"vibe_code"},"prompt_cache_key":"sess-existing","messages":[{"role":"user","content":"hi"}]}`)
-	out2, chg2 := TransformMistralChatRequest(raw2, "mistral-large-4", DefaultConfig())
+	wireCfg := DefaultConfig()
+	wireCfg.EmulateVibeClient = false
+	wireCfg.ExtraBody = nil
+	raw2 := []byte(`{"model":"mistral-large-4","prompt_mode":"reasoning","messages":[{"role":"user","content":"hi"}]}`)
+	out2, chg2 := TransformMistralChatRequest(raw2, "mistral-large-4", wireCfg)
 	if chg2 {
 		t.Fatalf("expected reasoning model without reasoning_effort to preserve prompt_mode, got %s", out2)
 	}
@@ -938,14 +955,16 @@ func TestTransformMistralChatRequest_DefaultExtraBodyMergeAndSessionFallback(t *
 		t.Fatalf("different conversations collided on prompt_cache_key: %q", k1)
 	}
 
-	// 2. Preserves explicit client values, merges nested metadata, and prunes empty/null metadata values (Mistral 422 hazard).
+	// 2. With EmulateVibeClient=false, preserves custom metadata keys, merges extra_body, and prunes empty/null values (Mistral 422 hazard).
+	noEmuCfg := DefaultConfig()
+	noEmuCfg.EmulateVibeClient = false
 	withExisting := []byte(`{
 		"model":"mistral-large-4",
 		"prompt_cache_key":"client-key-99",
 		"metadata":{"user_tag":"keep-me","empty_str":"","null_val":null},
 		"messages":[{"role":"user","content":"hi"}]
 	}`)
-	outExisting, chgExisting := TransformMistralChatRequestWithContext(withExisting, "mistral-large-4", cfg, RequestContext{SessionID: "host-session-ignored"})
+	outExisting, chgExisting := TransformMistralChatRequestWithContext(withExisting, "mistral-large-4", noEmuCfg, RequestContext{SessionID: "host-session-ignored"})
 	if !chgExisting {
 		t.Fatal("expected metadata merge + empty-value pruning to change body")
 	}
@@ -966,7 +985,7 @@ func TestTransformMistralChatRequest_DefaultExtraBodyMergeAndSessionFallback(t *
 	}
 
 	// 3. Idempotent when request already satisfies defaults.
-	outAgain, chgAgain := TransformMistralChatRequestWithContext(outExisting, "mistral-large-4", cfg, RequestContext{SessionID: "host-session-ignored"})
+	outAgain, chgAgain := TransformMistralChatRequestWithContext(outExisting, "mistral-large-4", noEmuCfg, RequestContext{SessionID: "host-session-ignored"})
 	if chgAgain {
 		t.Fatalf("expected second pass to be idempotent, got changed=%v out=%s", chgAgain, outAgain)
 	}
@@ -1018,5 +1037,129 @@ func TestExtractSessionIDFromRequest_PriorityAndPrefixStripping(t *testing.T) {
 	sid = extractSessionIDFromRequest(map[string][]string{"X-Session-Id": {"task:build-42"}}, nil, nil)
 	if sid != "task:build-42" {
 		t.Fatalf("got %q, want task:build-42 verbatim", sid)
+	}
+}
+
+func TestTransformMistralChatRequest_OfficialVibeEmulation(t *testing.T) {
+	cfg := DefaultConfig()
+
+	// 1. User prompt turn -> main_call, full Vibe metadata, Claude metadata.user_id scrubbed, parallel_tool_calls defaulted to true.
+	turn1 := []byte(`{
+		"model": "mistral-large-4",
+		"metadata": {
+			"user_id": "{\"device_id\":\"dev1\",\"session_id\":\"claude-sess-1\"}",
+			"empty_field": ""
+		},
+		"tools": [{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{}}}}],
+		"messages": [
+			{"role":"system","content":"You are a coding assistant."},
+			{"role":"user","content":"Inspect main.go"}
+		]
+	}`)
+	out1, chg1 := TransformMistralChatRequestWithContext(turn1, "mistral-large-4", cfg, RequestContext{
+		SessionID:       "claude-sess-1",
+		ParentSessionID: "root-sess-0",
+	})
+	if !chg1 {
+		t.Fatal("expected Vibe emulation changes on turn1")
+	}
+	var m1 map[string]any
+	if err := json.Unmarshal(out1, &m1); err != nil {
+		t.Fatal(err)
+	}
+	if m1["parallel_tool_calls"] != true {
+		t.Fatalf("expected parallel_tool_calls=true when tools present, got %v", m1["parallel_tool_calls"])
+	}
+	if m1["prompt_cache_key"] != "claude-sess-1" {
+		t.Fatalf("prompt_cache_key = %v, want claude-sess-1", m1["prompt_cache_key"])
+	}
+	meta1, _ := m1["metadata"].(map[string]any)
+	if _, leaked := meta1["user_id"]; leaked {
+		t.Fatalf("leaked Claude metadata.user_id was not scrubbed: %#v", meta1)
+	}
+	if _, leaked := meta1["empty_field"]; leaked {
+		t.Fatalf("empty_field was not scrubbed: %#v", meta1)
+	}
+	wantStatic := map[string]string{
+		"call_source":       "vibe_code",
+		"call_type":         "main_call",
+		"host_kind":         "local",
+		"agent_entrypoint":  "cli",
+		"agent_version":     "3.1.5",
+		"client_name":       "vibe_rs",
+		"client_version":    "3.1.5",
+		"version":           "3.1.5",
+		"os":                "linux",
+		"arch":              "x86_64",
+		"os_version":        "24.04",
+		"session_id":        "claude-sess-1",
+		"parent_session_id": "root-sess-0",
+	}
+	for k, want := range wantStatic {
+		if meta1[k] != want {
+			t.Fatalf("metadata.%s = %v, want %q (all=%#v)", k, meta1[k], want, meta1)
+		}
+	}
+	msgID1, _ := meta1["message_id"].(string)
+	if len(msgID1) != 36 {
+		t.Fatalf("expected 36-char UUID message_id, got %q", msgID1)
+	}
+
+	// Idempotent on second pass.
+	if outAgain, chgAgain := TransformMistralChatRequestWithContext(out1, "mistral-large-4", cfg, RequestContext{
+		SessionID:       "claude-sess-1",
+		ParentSessionID: "root-sess-0",
+	}); chgAgain {
+		t.Fatalf("expected second pass to be idempotent, got: %s", outAgain)
+	}
+
+	// 2. Tool-loop follow-up in the same user turn -> secondary_call, SAME message_id, preserves explicit parallel_tool_calls=false.
+	toolFollowup := []byte(`{
+		"model": "mistral-large-4",
+		"parallel_tool_calls": false,
+		"tools": [{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{}}}}],
+		"messages": [
+			{"role":"system","content":"You are a coding assistant."},
+			{"role":"user","content":"Inspect main.go"},
+			{"role":"assistant","content":"","tool_calls":[{"id":"abc123456","type":"function","function":{"name":"bash","arguments":"{}"}}]},
+			{"role":"tool","tool_call_id":"abc123456","content":"ok"}
+		]
+	}`)
+	outTool, _ := TransformMistralChatRequestWithContext(toolFollowup, "mistral-large-4", cfg, RequestContext{SessionID: "claude-sess-1"})
+	var mTool map[string]any
+	_ = json.Unmarshal(outTool, &mTool)
+	if mTool["parallel_tool_calls"] != false {
+		t.Fatalf("explicit parallel_tool_calls=false was overwritten: %v", mTool["parallel_tool_calls"])
+	}
+	metaTool := mTool["metadata"].(map[string]any)
+	if metaTool["call_type"] != "secondary_call" {
+		t.Fatalf("tool follow-up call_type = %v, want secondary_call", metaTool["call_type"])
+	}
+	if metaTool["message_id"] != msgID1 {
+		t.Fatalf("tool follow-up message_id drifted: %v vs %q", metaTool["message_id"], msgID1)
+	}
+
+	// 3. Next user turn -> back to main_call with a NEW message_id, no tools -> no parallel_tool_calls.
+	turn2 := []byte(`{
+		"model": "mistral-large-4",
+		"messages": [
+			{"role":"system","content":"You are a coding assistant."},
+			{"role":"user","content":"Inspect main.go"},
+			{"role":"assistant","content":"Done."},
+			{"role":"user","content":"Now run tests"}
+		]
+	}`)
+	outTurn2, _ := TransformMistralChatRequestWithContext(turn2, "mistral-large-4", cfg, RequestContext{SessionID: "claude-sess-1"})
+	var mTurn2 map[string]any
+	_ = json.Unmarshal(outTurn2, &mTurn2)
+	if _, hasPTC := mTurn2["parallel_tool_calls"]; hasPTC {
+		t.Fatalf("expected no parallel_tool_calls without tools, got %v", mTurn2["parallel_tool_calls"])
+	}
+	metaTurn2 := mTurn2["metadata"].(map[string]any)
+	if metaTurn2["call_type"] != "main_call" {
+		t.Fatalf("next user turn call_type = %v, want main_call", metaTurn2["call_type"])
+	}
+	if metaTurn2["message_id"] == msgID1 || len(metaTurn2["message_id"].(string)) != 36 {
+		t.Fatalf("expected fresh 36-char UUID message_id on turn2, got %v (turn1=%q)", metaTurn2["message_id"], msgID1)
 	}
 }

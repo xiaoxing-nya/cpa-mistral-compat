@@ -745,14 +745,14 @@ func TestPluginReconfigure_ExtraBodyCustomDisableAndInvalid(t *testing.T) {
 		t.Fatalf("unexpected custom extra_body output: %s", out)
 	}
 
-	// 3. Explicit empty object disables default extra_body injection.
+	// 3. Explicit empty extra_body + emulate_vibe_client: false disables all extra injections.
 	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
-		"config_yaml": []byte("extra_body: {}\n"),
+		"config_yaml": []byte("emulate_vibe_client: false\nextra_body: {}\n"),
 	})
 	rawClean := []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`)
 	outDisabled, chgDisabled := TransformMistralChatRequestWithContext(rawClean, "mistral-large-4", getConfig(), RequestContext{SessionID: "sess-1"})
 	if chgDisabled {
-		t.Fatalf("expected extra_body: {} to disable default injection, got: %s", outDisabled)
+		t.Fatalf("expected emulate_vibe_client=false + extra_body={} to disable all injections, got: %s", outDisabled)
 	}
 
 	// 4. Invalid extra_body type returns error and preserves previous config.
@@ -770,5 +770,133 @@ func TestPluginReconfigure_ExtraBodyCustomDisableAndInvalid(t *testing.T) {
 	}
 	if len(getConfig().ExtraBody) != 0 {
 		t.Fatalf("expected previous empty extra_body preserved after invalid reconfigure, got %#v", getConfig().ExtraBody)
+	}
+}
+
+func TestRequestInterceptAfter_VibeUserAgentEmulationAndBilingualConfigFields(t *testing.T) {
+	resetPluginStateForTest()
+	t.Cleanup(resetPluginStateForTest)
+	discoveredMu.Lock()
+	mistralCredIDs["openai-compatibility:mistral:aaa"] = true
+	knownCredIDs["openai-compatibility:mistral:aaa"] = true
+	knownCredIDs["openai-compatibility:cline-pass:bbb"] = true
+	discoveredMu.Unlock()
+
+	// 1. Every registered ConfigField must include clear bilingual (Chinese + English) descriptions.
+	regEnv := callPluginMethodForTest(t, "plugin.register", nil)
+	var reg registrationResponse
+	if err := json.Unmarshal(regEnv.Result, &reg); err != nil {
+		t.Fatal(err)
+	}
+	if reg.Metadata.Version != "0.3.0" {
+		t.Fatalf("version = %q, want 0.3.0", reg.Metadata.Version)
+	}
+	seenFields := map[string]bool{}
+	for _, f := range reg.Metadata.ConfigFields {
+		seenFields[f.Name] = true
+		hasCJK := false
+		for _, r := range f.Description {
+			if r >= 0x4e00 && r <= 0x9fff {
+				hasCJK = true
+				break
+			}
+		}
+		if !hasCJK || !bytes.Contains([]byte(f.Description), []byte(" | ")) {
+			t.Fatalf("ConfigField %q missing bilingual '中文 | English' description: %q", f.Name, f.Description)
+		}
+	}
+	for _, reqField := range []string{"emulate_vibe_client", "vibe_version", "extra_body", "normalize_tool_call_ids", "convert_thinking_history", "providers", "models"} {
+		if !seenFields[reqField] {
+			t.Fatalf("missing ConfigField %q in registration", reqField)
+		}
+	}
+
+	// 2. Non-Vibe UA on Mistral (same-protocol OpenAI) -> rewritten to official Vibe UA.
+	env1 := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers":        map[string][]string{"User-Agent": {"claude-cli/2.1.228 (external, cli)"}},
+		"Body":           []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:mistral:aaa"},
+	})
+	var resp1 requestInterceptResp
+	_ = json.Unmarshal(env1.Result, &resp1)
+	if ua := resp1.Headers["User-Agent"]; len(ua) != 1 || ua[0] != "mistral-client-python/Mistral-Vibe/3.1.5" {
+		t.Fatalf("same-proto UA = %#v, want official Vibe UA", ua)
+	}
+
+	// 3. Cross-protocol (claude -> openai) with NO thinking change still returns official Vibe UA header.
+	envCross := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "claude",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers":        map[string][]string{"User-Agent": {"claude-cli/2.1.228"}},
+		"Body":           []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:mistral:aaa"},
+	})
+	var respCross requestInterceptResp
+	_ = json.Unmarshal(envCross.Result, &respCross)
+	if ua := respCross.Headers["User-Agent"]; len(ua) != 1 || ua[0] != "mistral-client-python/Mistral-Vibe/3.1.5" {
+		t.Fatalf("cross-proto UA = %#v, want official Vibe UA", ua)
+	}
+
+	// 4. Real official Vibe CLI UA is preserved untouched.
+	envReal := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers":        map[string][]string{"User-Agent": {"mistral-client-python/Mistral-Vibe/3.9.0"}},
+		"Body":           []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:mistral:aaa"},
+	})
+	var respReal requestInterceptResp
+	_ = json.Unmarshal(envReal.Result, &respReal)
+	if len(respReal.Headers) != 0 {
+		t.Fatalf("expected real official Vibe UA preserved untouched, got headers: %#v", respReal.Headers)
+	}
+
+	// 5. Non-Mistral credential must NOT get Vibe UA override.
+	envOther := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers":        map[string][]string{"User-Agent": {"claude-cli/2.1.228"}},
+		"Body":           []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:cline-pass:bbb"},
+	})
+	var respOther requestInterceptResp
+	_ = json.Unmarshal(envOther.Result, &respOther)
+	if len(respOther.Headers) != 0 || len(respOther.Body) != 0 {
+		t.Fatalf("expected non-Mistral credential completely untouched, got %+v", respOther)
+	}
+
+	// 6. Custom vibe_version updates both UA and metadata consistently.
+	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
+		"config_yaml": []byte("vibe_version: \"3.2.0\"\n"),
+	})
+	envCustomVer := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers":        map[string][]string{"User-Agent": {"codex-cli/1.0"}},
+		"Body":           []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`),
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:mistral:aaa"},
+	})
+	var respCustomVer requestInterceptResp
+	_ = json.Unmarshal(envCustomVer.Result, &respCustomVer)
+	if ua := respCustomVer.Headers["User-Agent"]; len(ua) != 1 || ua[0] != "mistral-client-python/Mistral-Vibe/3.2.0" {
+		t.Fatalf("custom vibe_version UA = %#v, want 3.2.0", ua)
+	}
+	var gotBody map[string]any
+	_ = json.Unmarshal(respCustomVer.Body, &gotBody)
+	gotMeta := gotBody["metadata"].(map[string]any)
+	if gotMeta["agent_version"] != "3.2.0" || gotMeta["client_version"] != "3.2.0" || gotMeta["version"] != "3.2.0" {
+		t.Fatalf("custom vibe_version metadata mismatch: %#v", gotMeta)
 	}
 }

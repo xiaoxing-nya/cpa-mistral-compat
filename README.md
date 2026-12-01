@@ -1,4 +1,4 @@
-# cpa-mistral-compat (v0.2.3)
+# cpa-mistral-compat (v0.3.0)
 
 CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容插件。
 
@@ -21,18 +21,12 @@ CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容�
    - 通过 `host.auth.list` + `host.auth.models`（并发单飞互斥刷新）识别 Mistral 凭证的 `id` / `auth_index`，并在 `request.intercept_after` 校验宿主传入的 `selected_auth_id` / `selected_auth_index`（`before` 阶段保持 `omit_body_before: true` 零拷贝）。非 Mistral 凭证（如 `cline-pass` 等）的请求哪怕模型名或别名完全相同也会零改动直接放行。
 5. **不支持的推理档位自动使用上游默认值**：
    - 对已知受限模型，仅删除其不支持的 `reasoning_effort`（包含不应直接发往 Mistral 的 `auto`）与非推理模型的 `prompt_mode`，让上游按模型默认档位推理；受支持的值与未知模型的值原样保留，绝不映射成其他档位。
-6. **默认额外请求体与 `${sessionId}` 展开（`extra_body`）**：
-   - 默认向命中 Mistral 凭证的请求（含同协议与跨协议）合并：
-     ```json
-     {
-       "metadata": {
-         "call_source": "vibe_code"
-       },
-       "prompt_cache_key": "${sessionId}"
-     }
-     ```
-   - 采用默认合并（不覆盖客户端已显式传入的非空 `prompt_cache_key` 或 `metadata.*`），并自动清理 `metadata` 中会导致 Mistral `422` 的 `null` / 空字符串字段；
-   - `${sessionId}` 按优先级自动提取：客户端显式会话头（`X-Claude-Code-Session-Id` / `Session-Id` / `X-Session-Id` / `X-Affinity` 等）→ 源请求体（`prompt_cache_key` / `conversation` / Claude `metadata.user_id`）→ CPA 宿主会话元数据（`execution_session_id` / `canonical_session_id` / `derived_session_id`，自动剥离内部前缀）→ 会话内容根（前导 `system` + 首条 `user`）确定性 UUID 兜底；可在插件 YAML 配置中通过 `extra_body` 覆盖（`extra_body: {}` 关闭）。
+6. **官方 Mistral Vibe 客户端行为模拟（`emulate_vibe_client` / `vibe_version`）与默认额外请求体（`extra_body`）**：
+   - **官方 `User-Agent` 伪装**：在 `request.intercept_after` 命中 Mistral 凭证（含同协议与跨协议）时，自动将出站 `User-Agent` 设为 `mistral-client-python/Mistral-Vibe/<vibe_version>`（默认 `3.1.5`；真实官方 Vibe 客户端 UA 原样保留，CPA 渠道 `headers.User-Agent` 仍可覆写）；
+   - **完整官方 `metadata` 画像与泄露清洗**：自动补全 `call_source: "vibe_code"`、`host_kind: "local"`、`agent_entrypoint: "cli"`、`client_name: "vibe_rs"`、`agent_version`/`client_version`/`version`、`os`/`arch`/`os_version`、`session_id`、`parent_session_id`（分叉会话时）；按对话末尾角色动态判定 `call_type`（用户提问首轮 `main_call`，工具续轮 `secondary_call`）并按当前用户轮次生成稳定 `message_id` UUID；自动清理非 Vibe 泄露字段（如 Claude Code 的 `metadata.user_id`）以及会触发 422 的空值/`null`；
+   - **工具调用默认行为**：存在非空 `tools` 且未显式指定 `parallel_tool_calls` 时，自动按官方 Vibe 习惯补上 `parallel_tool_calls: true`；
+   - **默认额外请求体（`extra_body`）与 `${sessionId}` 展开**：默认合并 `{"metadata":{"call_source":"vibe_code"},"prompt_cache_key":"${sessionId}"}`（不覆盖已有非空值；设 `extra_body: {}` 可关闭）；`${sessionId}` 按 客户端会话头 → 源请求体 → CPA 宿主会话元数据 → 会话内容根 UUID 优先级自动解析；
+   - 配合 CPA 渠道配置 `headers: { x-affinity: "$CPA-SESSION-ID" }` 可进一步同步官方 pod 缓存粘性路由；插件设置面板全部配置项均提供中英双语通俗说明。
 7. **C ABI 安全与无锁配置热重载**：
    - 所有 C 导出入口均有 `defer recover()` 捕获 panic，限制请求体上限并使用原子读写的宿主回调表与带 `NULL` 检查的 `cpa_copy_out`；
    - 配置通过 `atomic.Pointer` 无锁读取，非法 YAML 在 `plugin.reconfigure` 时返回 `invalid_config` 并保留原配置，空配置重置为默认值。

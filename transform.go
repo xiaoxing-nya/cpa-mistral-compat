@@ -11,9 +11,22 @@ import (
 	"strings"
 )
 
+const (
+	defaultVibeVersion    = "3.1.5"
+	vibeUserAgentPrefix   = "mistral-client-python/Mistral-Vibe/"
+	defaultVibeClientName = "vibe_rs"
+	defaultVibeEntrypoint = "cli"
+	defaultVibeHostKind   = "local"
+	defaultVibeOS         = "linux"
+	defaultVibeArch       = "x86_64"
+	defaultVibeOSVersion  = "24.04"
+)
+
 // Config holds runtime plugin settings.
 type Config struct {
 	Enabled                bool
+	EmulateVibeClient      bool
+	VibeVersion            string
 	Models                 []string
 	Providers              []string
 	NormalizeToolCallIDs   bool
@@ -21,9 +34,30 @@ type Config struct {
 	ExtraBody              map[string]any
 }
 
-// RequestContext carries per-request metadata (e.g. resolved session ID) for template expansion.
+// RequestContext carries per-request metadata (resolved session / parent session IDs) for Vibe emulation & template expansion.
 type RequestContext struct {
-	SessionID string
+	SessionID       string
+	ParentSessionID string
+}
+
+// EffectiveVibeVersion returns the trimmed configured Vibe version or the built-in default.
+func EffectiveVibeVersion(cfg Config) string {
+	if v := strings.TrimSpace(cfg.VibeVersion); v != "" {
+		return v
+	}
+	return defaultVibeVersion
+}
+
+// EffectiveVibeUserAgent returns the official Mistral Vibe CLI User-Agent for cfg.
+func EffectiveVibeUserAgent(cfg Config) string {
+	return vibeUserAgentPrefix + EffectiveVibeVersion(cfg)
+}
+
+// ShouldOverrideUserAgent reports whether an inbound User-Agent should be replaced with the official Vibe UA.
+// Real official Mistral Vibe UAs are preserved untouched.
+func ShouldOverrideUserAgent(currentUA string) bool {
+	trimmed := strings.TrimSpace(currentUA)
+	return !strings.HasPrefix(strings.ToLower(trimmed), strings.ToLower(vibeUserAgentPrefix))
 }
 
 // DefaultExtraBody returns a fresh copy of the default extra request body merged into Mistral requests.
@@ -36,10 +70,12 @@ func DefaultExtraBody() map[string]any {
 	}
 }
 
-// DefaultConfig returns out-of-the-box defaults for Mistral protocol wire-format compatibility.
+// DefaultConfig returns out-of-the-box defaults for Mistral protocol wire-format compatibility and official Vibe emulation.
 func DefaultConfig() Config {
 	return Config{
-		Enabled: true,
+		Enabled:           true,
+		EmulateVibeClient: true,
+		VibeVersion:       defaultVibeVersion,
 		Models: []string{
 			"mistral*",
 			"*mistral*",
@@ -824,18 +860,41 @@ func TransformMistralChatRequestWithContext(body []byte, envelopeModel string, c
 		}
 	}
 
-	// 7. Merge default extra_body fields (e.g. metadata.call_source, prompt_cache_key with ${sessionId})
-	if len(cfg.ExtraBody) > 0 {
-		sessionID := ""
-		if extraBodyNeedsSessionID(cfg.ExtraBody) {
-			sessionID = sanitizeClientSessionID(rctx.SessionID)
-			if sessionID == "" {
-				sessionID = sanitizeClientSessionID(jsonStringValuePreserveCase(root["prompt_cache_key"]))
-			}
-			if sessionID == "" {
-				sessionID = deriveFallbackSessionID(rawMsgs, targetModel)
+	// 6b. Official Vibe CLI defaults parallel_tool_calls=true whenever tools are present.
+	if cfg.EmulateVibeClient {
+		if toolsRaw, hasTools := root["tools"]; hasTools && string(bytes.TrimSpace(toolsRaw)) != "null" && string(bytes.TrimSpace(toolsRaw)) != "[]" {
+			if _, hasPTC := root["parallel_tool_calls"]; !hasPTC {
+				root["parallel_tool_calls"] = json.RawMessage("true")
+				changed = true
 			}
 		}
+	}
+
+	// 7. Resolve session identity, apply official Vibe metadata emulation, and merge extra_body defaults.
+	sessionID := ""
+	if cfg.EmulateVibeClient || (len(cfg.ExtraBody) > 0 && extraBodyNeedsSessionID(cfg.ExtraBody)) {
+		sessionID = sanitizeClientSessionID(rctx.SessionID)
+		if sessionID == "" {
+			sessionID = sanitizeClientSessionID(jsonStringValuePreserveCase(root["prompt_cache_key"]))
+		}
+		if sessionID == "" {
+			sessionID = deriveFallbackSessionID(rawMsgs, targetModel)
+		}
+	}
+
+	if cfg.EmulateVibeClient {
+		var configuredExtraMeta map[string]any
+		if len(cfg.ExtraBody) > 0 {
+			if em, ok := cfg.ExtraBody["metadata"].(map[string]any); ok {
+				configuredExtraMeta = em
+			}
+		}
+		if applyVibeMetadataEmulation(root, rawMsgs, cfg, sessionID, sanitizeClientSessionID(rctx.ParentSessionID), configuredExtraMeta) {
+			changed = true
+		}
+	}
+
+	if len(cfg.ExtraBody) > 0 {
 		if applyDefaultExtraBody(root, cfg.ExtraBody, sessionID) {
 			changed = true
 		}
@@ -1049,6 +1108,173 @@ func extractSessionIDFromRequest(headers map[string][]string, meta map[string]an
 		}
 	}
 	return ""
+}
+
+func extractParentSessionIDFromRequest(meta map[string]any, sessionID string) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	for _, key := range []string{"parent_session_id", "root_session_id"} {
+		if v, _ := meta[key].(string); v != "" {
+			if cleaned := cleanHostSessionID(v); cleaned != "" && cleaned != sessionID {
+				return cleaned
+			}
+		}
+	}
+	return ""
+}
+
+// officialVibeMetadataKeys mirrors TelemetryRequestMetadata in mistralai/mistral-vibe.
+var officialVibeMetadataKeys = map[string]struct{}{
+	"call_source":       {},
+	"call_type":         {},
+	"host_kind":         {},
+	"agent_entrypoint":  {},
+	"agent_version":     {},
+	"client_name":       {},
+	"client_version":    {},
+	"version":           {},
+	"os":                {},
+	"arch":              {},
+	"os_version":        {},
+	"terminal_emulator": {},
+	"session_id":        {},
+	"parent_session_id": {},
+	"message_id":        {},
+	"user_plan":         {},
+}
+
+// inferVibeCallTypeAndMessageID mirrors Mistral Vibe's turn attribution:
+//   - call_type: "secondary_call" for tool-loop follow-ups (trailing tool message after the last user turn),
+//     "main_call" for the first completion answering a user prompt.
+//   - message_id: deterministic UUID bound to the active turn's last user message so all tool iterations
+//     within the same user turn share one message_id and advance on the next user prompt.
+func inferVibeCallTypeAndMessageID(rawMsgs []json.RawMessage, sessionID string) (callType string, messageID string) {
+	callType = "main_call"
+	if len(rawMsgs) == 0 {
+		return callType, ""
+	}
+	sawToolBeforeUser := false
+	lastUserIdx := -1
+	var lastUserText string
+	for i := len(rawMsgs) - 1; i >= 0; i-- {
+		var msg map[string]json.RawMessage
+		if json.Unmarshal(rawMsgs[i], &msg) != nil || msg == nil {
+			continue
+		}
+		role := jsonStringValue(msg["role"])
+		switch role {
+		case "tool":
+			if lastUserIdx == -1 {
+				sawToolBeforeUser = true
+			}
+		case "user":
+			if lastUserIdx == -1 {
+				lastUserIdx = i
+				lastUserText = extractTextForSessionSeed(msg["content"])
+			}
+		}
+		if lastUserIdx != -1 {
+			break
+		}
+	}
+	if sawToolBeforeUser {
+		callType = "secondary_call"
+	}
+	if lastUserIdx >= 0 {
+		if len(lastUserText) > 2048 {
+			lastUserText = lastUserText[:2048]
+		}
+		seed := sessionID + "\x00" + strconv.Itoa(lastUserIdx) + "\x00" + lastUserText
+		messageID = formatDeterministicUUID("cpa-mistral-compat:vibe-msg:v1", seed)
+	}
+	return callType, messageID
+}
+
+// applyVibeMetadataEmulation aligns request.metadata with the official Mistral Vibe CLI shape:
+//  1. Strips non-Vibe leaked keys (e.g. Claude Code's metadata.user_id) unless explicitly declared in extra_body.metadata.
+//  2. Strips empty/null values that trigger Mistral 422 "metadata value cannot be empty".
+//  3. Applies extra_body.metadata defaults (higher priority) and then official Vibe defaults without overwriting
+//     existing non-empty official Vibe values.
+func applyVibeMetadataEmulation(
+	root map[string]json.RawMessage,
+	rawMsgs []json.RawMessage,
+	cfg Config,
+	sessionID string,
+	parentSessionID string,
+	extraMeta map[string]any,
+) bool {
+	var existing map[string]json.RawMessage
+	rawExisting, hasExisting := root["metadata"]
+	wasValidObj := hasExisting && string(bytes.TrimSpace(rawExisting)) != "null" &&
+		json.Unmarshal(rawExisting, &existing) == nil && existing != nil
+	if !wasValidObj {
+		existing = make(map[string]json.RawMessage, 14)
+	}
+
+	changed := !wasValidObj
+	if wasValidObj {
+		for k, v := range existing {
+			_, isOfficial := officialVibeMetadataKeys[k]
+			_, isConfigured := extraMeta[k]
+			if (!isOfficial && !isConfigured) || isRawMissingOrEmpty(v, true) {
+				delete(existing, k)
+				changed = true
+			}
+		}
+	}
+
+	// Let user-configured extra_body.metadata win over built-in defaults (still without overwriting valid client fields).
+	if len(extraMeta) > 0 {
+		if applyDefaultExtraBody(existing, extraMeta, sessionID) {
+			changed = true
+		}
+	}
+
+	ver := EffectiveVibeVersion(cfg)
+	callType, messageID := inferVibeCallTypeAndMessageID(rawMsgs, sessionID)
+	defaults := map[string]any{
+		"call_source":      "vibe_code",
+		"call_type":        callType,
+		"host_kind":        defaultVibeHostKind,
+		"agent_entrypoint": defaultVibeEntrypoint,
+		"agent_version":    ver,
+		"client_name":      defaultVibeClientName,
+		"client_version":   ver,
+		"version":          ver,
+		"os":               defaultVibeOS,
+		"arch":             defaultVibeArch,
+		"os_version":       defaultVibeOSVersion,
+	}
+	if sessionID != "" {
+		defaults["session_id"] = sessionID
+	}
+	if parentSessionID != "" && parentSessionID != sessionID {
+		defaults["parent_session_id"] = parentSessionID
+	}
+	if messageID != "" {
+		defaults["message_id"] = messageID
+	}
+	if applyDefaultExtraBody(existing, defaults, sessionID) {
+		changed = true
+	}
+
+	if len(existing) == 0 {
+		if hasExisting {
+			delete(root, "metadata")
+			return true
+		}
+		return false
+	}
+	if !changed {
+		return false
+	}
+	enc, err := marshalNoEscape(existing)
+	if err != nil {
+		return false
+	}
+	root["metadata"] = enc
+	return true
 }
 
 func extractTextForSessionSeed(raw json.RawMessage) string {

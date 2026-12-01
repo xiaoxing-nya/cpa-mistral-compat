@@ -22,7 +22,7 @@ const (
 	abiVersion      uint32 = 1
 	schemaVersion   uint32 = 7
 	pluginName             = "cpa-mistral-compat"
-	pluginVersion          = "0.2.3"
+	pluginVersion          = "0.3.0"
 	maxRequestBytes        = 1 << 30
 )
 
@@ -74,8 +74,9 @@ type registrationResponse struct {
 }
 
 type crossProtoTargetInfo struct {
-	ts        time.Time
-	sessionID string
+	ts              time.Time
+	sessionID       string
+	parentSessionID string
 }
 
 var (
@@ -194,12 +195,14 @@ func getConfig() Config {
 }
 
 type pluginConfigYAML struct {
-	Enabled              *bool `yaml:"enabled"`
-	Models               any   `yaml:"models"`
-	Providers            any   `yaml:"providers"`
-	NormalizeToolCallIDs *bool `yaml:"normalize_tool_call_ids"`
-	ConvertThinking      *bool `yaml:"convert_thinking_history"`
-	ExtraBody            any   `yaml:"extra_body"`
+	Enabled              *bool   `yaml:"enabled"`
+	EmulateVibeClient    *bool   `yaml:"emulate_vibe_client"`
+	VibeVersion          *string `yaml:"vibe_version"`
+	Models               any     `yaml:"models"`
+	Providers            any     `yaml:"providers"`
+	NormalizeToolCallIDs *bool   `yaml:"normalize_tool_call_ids"`
+	ConvertThinking      *bool   `yaml:"convert_thinking_history"`
+	ExtraBody            any     `yaml:"extra_body"`
 }
 
 func normalizeYAMLObjectValue(fieldName string, raw any) (any, error) {
@@ -293,6 +296,14 @@ func applyPluginConfigStruct(cfg *Config, pc pluginConfigYAML) error {
 	if pc.Enabled != nil {
 		cfg.Enabled = *pc.Enabled
 	}
+	if pc.EmulateVibeClient != nil {
+		cfg.EmulateVibeClient = *pc.EmulateVibeClient
+	}
+	if pc.VibeVersion != nil {
+		if trimmed := strings.TrimSpace(*pc.VibeVersion); trimmed != "" {
+			cfg.VibeVersion = trimmed
+		}
+	}
 	models, err := parseStringListField("models", pc.Models)
 	if err != nil {
 		return err
@@ -369,34 +380,46 @@ func buildRegistration() ([]byte, error) {
 			GitHubRepository: "https://github.com/xiaoxing-nya/cpa-mistral-compat",
 			ConfigFields: []configField{
 				{
-					Name:        "models",
-					Type:        "array",
-					Default:     defCfg.Models,
-					Description: "Fallback model patterns used only when host omits selected_auth_id metadata.",
-				},
-				{
-					Name:        "providers",
-					Type:        "array",
-					Default:     defCfg.Providers,
-					Description: "Extra openai-compatibility provider names routed to Mistral API (names containing mistral match automatically).",
-				},
-				{
-					Name:        "normalize_tool_call_ids",
+					Name:        "emulate_vibe_client",
 					Type:        "boolean",
-					Default:     true,
-					Description: "Deterministically normalize tool_call_id to 9-char alphanumeric for Mistral.",
+					Default:     defCfg.EmulateVibeClient,
+					Description: "开启官方 Vibe 客户端模拟：自动伪装官方 User-Agent，补齐完整 Vibe metadata（含动态 call_type 和 message_id），自动清理 Claude 等第三方泄露字段，有工具时默认补上 parallel_tool_calls: true。关闭后仅做基础格式兼容，不伪装客户端。 | Emulate the official Mistral Vibe CLI: spoof official User-Agent, populate full Vibe metadata (with dynamic call_type & message_id), strip leaked third-party metadata (e.g. Claude user_id), and default parallel_tool_calls: true when tools exist. Turn off for wire-format compatibility only.",
 				},
 				{
-					Name:        "convert_thinking_history",
-					Type:        "boolean",
-					Default:     true,
-					Description: "Convert assistant reasoning_content into Mistral typed thinking content blocks.",
+					Name:        "vibe_version",
+					Type:        "string",
+					Default:     defCfg.VibeVersion,
+					Description: "模拟的官方 Vibe 版本号：同时用在 User-Agent 请求头和 metadata 版本字段里，保持指纹一致；留空默认 3.1.5。 | Official Mistral Vibe version to emulate (applied consistently to both User-Agent and request metadata). Defaults to 3.1.5.",
 				},
 				{
 					Name:        "extra_body",
 					Type:        "object",
 					Default:     defCfg.ExtraBody,
-					Description: "Default extra JSON body fields merged into Mistral requests without overwriting existing values (supports ${sessionId}; set {} to disable).",
+					Description: "默认合并到 Mistral 请求体里的额外 JSON 字段：只补缺失项，不覆盖客户端已传的非空值；支持 ${sessionId} 自动替换成当前会话 ID（用于命中缓存和计入 Vibe 额度）。改成 {} 可关闭额外字段注入。 | Default extra JSON fields merged into Mistral requests without overwriting client values. Supports ${sessionId} for prompt caching and Vibe quota billing. Set to {} to disable.",
+				},
+				{
+					Name:        "normalize_tool_call_ids",
+					Type:        "boolean",
+					Default:     true,
+					Description: "自动修正工具调用 ID：Mistral 严格要求 tool_call_id 为 9 位字母数字，开启后会把不合规范的 ID 稳定转成 9 位格式，防止报错 422。建议保持开启。 | Normalize tool_call_id into Mistral's required 9-character alphanumeric format to avoid 422 errors. Keep enabled.",
+				},
+				{
+					Name:        "convert_thinking_history",
+					Type:        "boolean",
+					Default:     true,
+					Description: "回传历史思考过程：把历史助手消息里的 reasoning_content 转成 Mistral 原生 thinking 块发回去，多轮推理更连贯。建议保持开启。 | Convert historical assistant reasoning_content into Mistral native thinking blocks for better multi-turn reasoning continuity. Keep enabled.",
+				},
+				{
+					Name:        "providers",
+					Type:        "array",
+					Default:     defCfg.Providers,
+					Description: "额外按 Mistral 处理的渠道名称：名字含 mistral 或地址含 mistral.ai 的渠道会自动识别，只有你自己起了别的名字（如 my-ai）时才需要加到这里。 | Extra provider names treated as Mistral. Channels whose name contains \"mistral\" or base URL contains \"mistral.ai\" match automatically; only add custom names here.",
+				},
+				{
+					Name:        "models",
+					Type:        "array",
+					Default:     defCfg.Models,
+					Description: "备用模型名匹配规则：只有旧版 CPA 未传凭证信息时才会用到；正常按渠道自动隔离，不会误伤其他渠道同名模型，一般不用改。 | Fallback model patterns used only when an older CPA host omits credential info. Normal setups isolate strictly by credential, so you rarely need to edit this.",
 				},
 			},
 		},
@@ -443,7 +466,8 @@ type requestInterceptReq struct {
 }
 
 type requestInterceptResp struct {
-	Body []byte `json:"Body,omitempty"`
+	Headers map[string][]string `json:"Headers,omitempty"`
+	Body    []byte              `json:"Body,omitempty"`
 }
 
 var (
@@ -507,7 +531,7 @@ func crossProtoTargetKey(fromFmt, model string) string {
 	return strings.ToLower(strings.TrimSpace(fromFmt)) + "|" + m
 }
 
-func markCrossProtoMistralTarget(fromFmt, model, sessionID string) {
+func markCrossProtoMistralTarget(fromFmt, model, sessionID, parentSessionID string) {
 	k := crossProtoTargetKey(fromFmt, model)
 	if k == "" {
 		return
@@ -522,7 +546,11 @@ func markCrossProtoMistralTarget(fromFmt, model, sessionID string) {
 	if len(crossProtoMistralTargets) >= 512 {
 		clear(crossProtoMistralTargets)
 	}
-	crossProtoMistralTargets[k] = crossProtoTargetInfo{ts: now, sessionID: sessionID}
+	crossProtoMistralTargets[k] = crossProtoTargetInfo{
+		ts:              now,
+		sessionID:       sessionID,
+		parentSessionID: parentSessionID,
+	}
 	discoveredMu.Unlock()
 }
 
@@ -660,29 +688,50 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 		}
 
 		sessionID := extractSessionIDFromRequest(req.Headers, req.Metadata, req.Body)
+		parentSessionID := extractParentSessionIDFromRequest(req.Metadata, sessionID)
+
+		var respHeaders map[string][]string
+		if cfg.EmulateVibeClient {
+			currentUA := extractHeaderCI(req.Headers, "user-agent")
+			if ShouldOverrideUserAgent(currentUA) {
+				respHeaders = map[string][]string{
+					"User-Agent": {EffectiveVibeUserAgent(cfg)},
+				}
+			}
+		}
 
 		if srcFmt == "" || srcFmt == "openai" {
-			if len(req.Body) == 0 {
-				return emptyInterceptEnvelope, nil
+			var outBody []byte
+			if len(req.Body) > 0 {
+				model := req.Model
+				if model == "" {
+					model = req.RequestedModel
+				}
+				if out, changed := TransformMistralChatRequestWithContext(req.Body, model, cfg, RequestContext{
+					SessionID:       sessionID,
+					ParentSessionID: parentSessionID,
+				}); changed {
+					outBody = out
+				}
 			}
-			model := req.Model
-			if model == "" {
-				model = req.RequestedModel
-			}
-			if out, changed := TransformMistralChatRequestWithContext(req.Body, model, cfg, RequestContext{SessionID: sessionID}); changed {
-				return okEnvelope(requestInterceptResp{Body: out})
+			if len(outBody) > 0 || len(respHeaders) > 0 {
+				return okEnvelope(requestInterceptResp{Headers: respHeaders, Body: outBody})
 			}
 			return emptyInterceptEnvelope, nil
 		}
 
 		// Cross-protocol request (claude / openai-response / gemini -> openai):
 		// strip unsupported source thinking here (before ApplyRequestThinkingDoc reads OriginalRequest),
-		// and mark the (SourceFormat, upstreamModel) pair with its session ID for request.normalize.
-		markCrossProtoMistralTarget(srcFmt, req.Model, sessionID)
+		// emulate official Vibe User-Agent header, and mark the (SourceFormat, upstreamModel) pair for request.normalize.
+		markCrossProtoMistralTarget(srcFmt, req.Model, sessionID, parentSessionID)
+		var outBody []byte
 		if len(req.Body) > 0 {
 			if out, changed := StripUnsupportedSourceThinking(req.Body, srcFmt, req.Model, req.RequestedModel); changed {
-				return okEnvelope(requestInterceptResp{Body: out})
+				outBody = out
 			}
+		}
+		if len(outBody) > 0 || len(respHeaders) > 0 {
+			return okEnvelope(requestInterceptResp{Headers: respHeaders, Body: outBody})
 		}
 		return emptyInterceptEnvelope, nil
 
@@ -708,7 +757,10 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 		if !ok {
 			return emptyPayloadEnvelope, nil
 		}
-		if out, changed := TransformMistralChatRequestWithContext(req.Body, req.Model, cfg, RequestContext{SessionID: targetInfo.sessionID}); changed {
+		if out, changed := TransformMistralChatRequestWithContext(req.Body, req.Model, cfg, RequestContext{
+			SessionID:       targetInfo.sessionID,
+			ParentSessionID: targetInfo.parentSessionID,
+		}); changed {
 			return okEnvelope(payloadResp{Body: out})
 		}
 		return emptyPayloadEnvelope, nil
