@@ -678,8 +678,9 @@ func TestRequestInterceptAfter_DefaultExtraBodyAndSessionIDPropagation(t *testin
 	_ = json.Unmarshal(normRespEnv.Result, &normResp2)
 	var gotResp2 map[string]any
 	_ = json.Unmarshal(normResp2.Body, &gotResp2)
-	if gotResp2["prompt_cache_key"] != "resp-explicit-key-77" {
-		t.Fatalf("expected responses prompt_cache_key preserved across translation, got %v; body=%s", gotResp2["prompt_cache_key"], normResp2.Body)
+	wantResp2 := NormalizeToVibeUUID("resp-explicit-key-77")
+	if gotResp2["prompt_cache_key"] != wantResp2 {
+		t.Fatalf("expected responses prompt_cache_key normalized to Vibe UUID %q across translation, got %v; body=%s", wantResp2, gotResp2["prompt_cache_key"], normResp2.Body)
 	}
 
 	// 4. Non-Mistral credential must NOT receive extra_body injection.
@@ -741,8 +742,9 @@ func TestPluginReconfigure_ExtraBodyCustomDisableAndInvalid(t *testing.T) {
 	var got map[string]any
 	_ = json.Unmarshal(out, &got)
 	gotMeta, _ := got["metadata"].(map[string]any)
-	if gotMeta["call_source"] != "vibe_code" || gotMeta["session_id"] != "sess-custom-42" || got["prompt_cache_key"] != "sess-custom-42" {
-		t.Fatalf("unexpected custom extra_body output: %s", out)
+	wantCustom42 := NormalizeToVibeUUID("sess-custom-42")
+	if gotMeta["call_source"] != "vibe_code" || gotMeta["session_id"] != wantCustom42 || got["prompt_cache_key"] != wantCustom42 {
+		t.Fatalf("unexpected custom extra_body output (want %q): %s", wantCustom42, out)
 	}
 
 	// 3. Explicit empty extra_body + emulate_vibe_client: false disables all extra injections.
@@ -788,7 +790,7 @@ func TestRequestInterceptAfter_VibeUserAgentEmulationAndBilingualConfigFields(t 
 	if err := json.Unmarshal(regEnv.Result, &reg); err != nil {
 		t.Fatal(err)
 	}
-	if reg.Metadata.Version != "0.3.0" {
+	if reg.Metadata.Version != "0.3.1" {
 		t.Fatalf("version = %q, want 0.3.0", reg.Metadata.Version)
 	}
 	seenFields := map[string]bool{}
@@ -855,8 +857,11 @@ func TestRequestInterceptAfter_VibeUserAgentEmulationAndBilingualConfigFields(t 
 	})
 	var respReal requestInterceptResp
 	_ = json.Unmarshal(envReal.Result, &respReal)
-	if len(respReal.Headers) != 0 {
+	if _, hasUA := respReal.Headers["User-Agent"]; hasUA {
 		t.Fatalf("expected real official Vibe UA preserved untouched, got headers: %#v", respReal.Headers)
+	}
+	if aff := respReal.Headers["X-Affinity"]; len(aff) != 1 || !canonicalUUIDRe.MatchString(aff[0]) {
+		t.Fatalf("expected clean 36-char UUID X-Affinity header, got %#v", respReal.Headers)
 	}
 
 	// 5. Non-Mistral credential must NOT get Vibe UA override.
@@ -898,5 +903,111 @@ func TestRequestInterceptAfter_VibeUserAgentEmulationAndBilingualConfigFields(t 
 	gotMeta := gotBody["metadata"].(map[string]any)
 	if gotMeta["agent_version"] != "3.2.0" || gotMeta["client_version"] != "3.2.0" || gotMeta["version"] != "3.2.0" {
 		t.Fatalf("custom vibe_version metadata mismatch: %#v", gotMeta)
+	}
+}
+
+func TestRequestInterceptAfter_CleanXAffinityUUIDAndConcurrentCrossProtoIsolation(t *testing.T) {
+	resetPluginStateForTest()
+	t.Cleanup(resetPluginStateForTest)
+	discoveredMu.Lock()
+	mistralCredIDs["openai-compatibility:mistral:aaa"] = true
+	knownCredIDs["openai-compatibility:mistral:aaa"] = true
+	knownCredIDs["openai-compatibility:cline-pass:bbb"] = true
+	discoveredMu.Unlock()
+
+	// 1. Forked session: X-Affinity uses root/parent_session_id UUID while body session_id uses child UUID (matching official Vibe).
+	forkEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Body":           []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"fork task"}]}`),
+		"Metadata": map[string]any{
+			"selected_auth_id":     "openai-compatibility:mistral:aaa",
+			"canonical_session_id": "claude:child-fork-id",
+			"parent_session_id":    "claude:11111111-2222-3333-4444-555555555555",
+		},
+	})
+	var forkResp requestInterceptResp
+	_ = json.Unmarshal(forkEnv.Result, &forkResp)
+	if aff := forkResp.Headers["X-Affinity"]; len(aff) != 1 || aff[0] != "11111111-2222-3333-4444-555555555555" {
+		t.Fatalf("fork X-Affinity = %#v, want parent root UUID without prefix", aff)
+	}
+	var forkBody map[string]any
+	_ = json.Unmarshal(forkResp.Body, &forkBody)
+	forkMeta := forkBody["metadata"].(map[string]any)
+	wantChild := NormalizeToVibeUUID("child-fork-id")
+	if forkMeta["session_id"] != wantChild || forkMeta["parent_session_id"] != "11111111-2222-3333-4444-555555555555" {
+		t.Fatalf("unexpected fork metadata: %#v", forkMeta)
+	}
+
+	// 2. Concurrent cross-protocol requests on the exact same model (claude -> openai, mistral-large-4):
+	// Session A and Session B interleave intercept_after before either enters request.normalize -> MUST NOT mix session IDs!
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "claude",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers":        map[string][]string{"X-Claude-Code-Session-Id": {"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}},
+		"Body":           []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"Session A unique prompt"}]}`),
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:mistral:aaa"},
+	})
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "claude",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers":        map[string][]string{"X-Claude-Code-Session-Id": {"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}},
+		"Body":           []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"Session B unique prompt"}]}`),
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:mistral:aaa"},
+	})
+
+	// Now Session A enters request.normalize AFTER Session B's intercept_after!
+	normAEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude",
+		"ToFormat":   "openai",
+		"Model":      "mistral-large-4",
+		"Body":       []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"Session A unique prompt"}]}`),
+	})
+	var normAResp payloadResp
+	_ = json.Unmarshal(normAEnv.Result, &normAResp)
+	var bodyA map[string]any
+	_ = json.Unmarshal(normAResp.Body, &bodyA)
+	if bodyA["prompt_cache_key"] != "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
+		t.Fatalf("Session A got mixed with Session B! prompt_cache_key=%v", bodyA["prompt_cache_key"])
+	}
+	if bodyA["metadata"].(map[string]any)["session_id"] != "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
+		t.Fatalf("Session A metadata.session_id mixed: %#v", bodyA["metadata"])
+	}
+
+	// Session B enters request.normalize -> gets Session B's UUID.
+	normBEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude",
+		"ToFormat":   "openai",
+		"Model":      "mistral-large-4",
+		"Body":       []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"Session B unique prompt"}]}`),
+	})
+	var normBResp payloadResp
+	_ = json.Unmarshal(normBEnv.Result, &normBResp)
+	var bodyB map[string]any
+	_ = json.Unmarshal(normBResp.Body, &bodyB)
+	if bodyB["prompt_cache_key"] != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" {
+		t.Fatalf("Session B got wrong key: %v", bodyB["prompt_cache_key"])
+	}
+
+	// 3. Non-Mistral credential with large base64 Body skips without touching Body.
+	bigNonMistral := bytes.Repeat([]byte("A"), 200*1024)
+	skipEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai",
+		"ToFormat":       "openai",
+		"Model":          "gpt-5",
+		"RequestedModel": "gpt-5",
+		"Body":           bigNonMistral,
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:cline-pass:bbb"},
+	})
+	var skipResp requestInterceptResp
+	_ = json.Unmarshal(skipEnv.Result, &skipResp)
+	if len(skipResp.Body) != 0 || len(skipResp.Headers) != 0 {
+		t.Fatalf("expected non-Mistral large body untouched, got %+v", skipResp)
 	}
 }

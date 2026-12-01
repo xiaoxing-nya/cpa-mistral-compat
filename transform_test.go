@@ -1070,8 +1070,13 @@ func TestTransformMistralChatRequest_OfficialVibeEmulation(t *testing.T) {
 	if m1["parallel_tool_calls"] != true {
 		t.Fatalf("expected parallel_tool_calls=true when tools present, got %v", m1["parallel_tool_calls"])
 	}
-	if m1["prompt_cache_key"] != "claude-sess-1" {
-		t.Fatalf("prompt_cache_key = %v, want claude-sess-1", m1["prompt_cache_key"])
+	wantSessionUUID := NormalizeToVibeUUID("claude-sess-1")
+	wantParentUUID := NormalizeToVibeUUID("root-sess-0")
+	if len(wantSessionUUID) != 36 || len(wantParentUUID) != 36 || wantSessionUUID == wantParentUUID {
+		t.Fatalf("unexpected Vibe UUID normalization: sess=%q parent=%q", wantSessionUUID, wantParentUUID)
+	}
+	if m1["prompt_cache_key"] != wantSessionUUID {
+		t.Fatalf("prompt_cache_key = %v, want Vibe UUID %q", m1["prompt_cache_key"], wantSessionUUID)
 	}
 	meta1, _ := m1["metadata"].(map[string]any)
 	if _, leaked := meta1["user_id"]; leaked {
@@ -1092,8 +1097,8 @@ func TestTransformMistralChatRequest_OfficialVibeEmulation(t *testing.T) {
 		"os":                "linux",
 		"arch":              "x86_64",
 		"os_version":        "24.04",
-		"session_id":        "claude-sess-1",
-		"parent_session_id": "root-sess-0",
+		"session_id":        wantSessionUUID,
+		"parent_session_id": wantParentUUID,
 	}
 	for k, want := range wantStatic {
 		if meta1[k] != want {
@@ -1161,5 +1166,46 @@ func TestTransformMistralChatRequest_OfficialVibeEmulation(t *testing.T) {
 	}
 	if metaTurn2["message_id"] == msgID1 || len(metaTurn2["message_id"].(string)) != 36 {
 		t.Fatalf("expected fresh 36-char UUID message_id on turn2, got %v (turn1=%q)", metaTurn2["message_id"], msgID1)
+	}
+}
+
+func TestNormalizeToVibeUUID_AndFastMessagePathEdgeCases(t *testing.T) {
+	// Real UUID preserved & lowercased.
+	if got := NormalizeToVibeUUID("550E8400-E29B-41D4-A716-446655440000"); got != "550e8400-e29b-41d4-a716-446655440000" {
+		t.Fatalf("real UUID changed: %q", got)
+	}
+	// 64-hex hash projected to deterministic 36-char UUID.
+	hex64 := "bf79a66749caf5b6041fb247a9fae05c657c779212c30ddaddbec554bff4630a"
+	u1 := NormalizeToVibeUUID(hex64)
+	u2 := NormalizeToVibeUUID(hex64)
+	if !canonicalUUIDRe.MatchString(u1) || u1 != u2 {
+		t.Fatalf("expected deterministic 36-char UUID for 64-hex, got %q / %q", u1, u2)
+	}
+
+	// Fast-path transformMessages edge case:
+	// 1) content key before role key on empty assistant -> must still be dropped (not misclassified as cleanFast).
+	// 2) clean assistant before a dropped empty trailing/non-trailing assistant -> still preserves prefix/drop semantics.
+	cfg := DefaultConfig()
+	cfg.EmulateVibeClient = false
+	cfg.ExtraBody = nil
+	raw := []byte(`{"model":"mistral-large-4","messages":[
+		{"role":"system","content":"sys"},
+		{"role":"user","content":"u1"},
+		{"content":"   ","role":"assistant"},
+		{"role":"assistant","content":"real answer"},
+		{"role":"user","content":"u2"}
+	]}`)
+	out, chg := TransformMistralChatRequest(raw, "mistral-large-4", cfg)
+	if !chg {
+		t.Fatal("expected whitespace-only assistant with content-before-role to be dropped")
+	}
+	var m map[string]any
+	_ = json.Unmarshal(out, &m)
+	msgs := m["messages"].([]any)
+	if len(msgs) != 4 {
+		t.Fatalf("expected 4 messages after dropping whitespace assistant, got %d: %s", len(msgs), out)
+	}
+	if msgs[2].(map[string]any)["content"] != "real answer" {
+		t.Fatalf("unexpected msg[2]: %#v", msgs[2])
 	}
 }

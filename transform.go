@@ -40,6 +40,23 @@ type RequestContext struct {
 	ParentSessionID string
 }
 
+var canonicalUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// NormalizeToVibeUUID ensures session/affinity identifiers match official Mistral Vibe's
+// 36-char lowercase UUID format (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+// Already-valid UUIDs are lowercased verbatim; non-UUID IDs (e.g. 64-hex hashes or custom strings)
+// are deterministically projected to an RFC 9562 UUIDv8 via SHA-256.
+func NormalizeToVibeUUID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if canonicalUUIDRe.MatchString(s) {
+		return strings.ToLower(s)
+	}
+	return formatDeterministicUUID("cpa-mistral-compat:vibe-uuid:v1", s)
+}
+
 // EffectiveVibeVersion returns the trimmed configured Vibe version or the built-in default.
 func EffectiveVibeVersion(cfg Config) string {
 	if v := strings.TrimSpace(cfg.VibeVersion); v != "" {
@@ -872,6 +889,7 @@ func TransformMistralChatRequestWithContext(body []byte, envelopeModel string, c
 
 	// 7. Resolve session identity, apply official Vibe metadata emulation, and merge extra_body defaults.
 	sessionID := ""
+	parentSessionID := ""
 	if cfg.EmulateVibeClient || (len(cfg.ExtraBody) > 0 && extraBodyNeedsSessionID(cfg.ExtraBody)) {
 		sessionID = sanitizeClientSessionID(rctx.SessionID)
 		if sessionID == "" {
@@ -879,6 +897,11 @@ func TransformMistralChatRequestWithContext(body []byte, envelopeModel string, c
 		}
 		if sessionID == "" {
 			sessionID = deriveFallbackSessionID(rawMsgs, targetModel)
+		}
+		parentSessionID = sanitizeClientSessionID(rctx.ParentSessionID)
+		if cfg.EmulateVibeClient {
+			sessionID = NormalizeToVibeUUID(sessionID)
+			parentSessionID = NormalizeToVibeUUID(parentSessionID)
 		}
 	}
 
@@ -889,7 +912,7 @@ func TransformMistralChatRequestWithContext(body []byte, envelopeModel string, c
 				configuredExtraMeta = em
 			}
 		}
-		if applyVibeMetadataEmulation(root, rawMsgs, cfg, sessionID, sanitizeClientSessionID(rctx.ParentSessionID), configuredExtraMeta) {
+		if applyVibeMetadataEmulation(root, rawMsgs, cfg, sessionID, parentSessionID, configuredExtraMeta) {
 			changed = true
 		}
 	}
@@ -1366,6 +1389,122 @@ func deriveFallbackSessionID(rawMsgs []json.RawMessage, model string) string {
 	return formatDeterministicUUID("cpa-mistral-compat:conv-root:v1", b.String())
 }
 
+func shortTextDigest(text string) string {
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return ""
+	}
+	if len(t) > 512 {
+		t = t[:512]
+	}
+	sum := sha256.Sum256([]byte(t))
+	return hex.EncodeToString(sum[:8])
+}
+
+// extractCrossProtoFingerprintFromSourceBody extracts a compact digest of the first user turn
+// from Claude, OpenAI Responses, or Gemini source request payloads so concurrent cross-protocol
+// requests targeting the same model do not overwrite each other's session metadata.
+func extractCrossProtoFingerprintFromSourceBody(sourceFormat string, body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var root map[string]json.RawMessage
+	if json.Unmarshal(body, &root) != nil || root == nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(sourceFormat)) {
+	case "claude":
+		var msgs []json.RawMessage
+		if json.Unmarshal(root["messages"], &msgs) == nil {
+			return extractFirstUserTextDigestFromMessages(msgs)
+		}
+	case "openai-response":
+		inpRaw, ok := root["input"]
+		if !ok {
+			return ""
+		}
+		if s := extractTextForSessionSeed(inpRaw); s != "" {
+			return shortTextDigest(s)
+		}
+		var items []json.RawMessage
+		if json.Unmarshal(inpRaw, &items) == nil {
+			for _, itemRaw := range items {
+				var item map[string]json.RawMessage
+				if json.Unmarshal(itemRaw, &item) != nil || item == nil {
+					continue
+				}
+				if jsonStringValue(item["role"]) == "user" {
+					if txt := extractTextForSessionSeed(item["content"]); txt != "" {
+						return shortTextDigest(txt)
+					}
+				}
+			}
+		}
+	case "gemini":
+		contentsRaw := root["contents"]
+		if len(contentsRaw) == 0 {
+			var reqObj map[string]json.RawMessage
+			if json.Unmarshal(root["request"], &reqObj) == nil && reqObj != nil {
+				contentsRaw = reqObj["contents"]
+			}
+		}
+		var contents []struct {
+			Role  string `json:"role"`
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		}
+		if json.Unmarshal(contentsRaw, &contents) == nil {
+			for _, c := range contents {
+				r := strings.ToLower(strings.TrimSpace(c.Role))
+				if r == "" || r == "user" {
+					var b strings.Builder
+					for _, p := range c.Parts {
+						if t := strings.TrimSpace(p.Text); t != "" {
+							if b.Len() > 0 {
+								b.WriteByte('\n')
+							}
+							b.WriteString(t)
+						}
+					}
+					if b.Len() > 0 {
+						return shortTextDigest(b.String())
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractFirstUserTextDigestFromMessages(rawMsgs []json.RawMessage) string {
+	for _, rm := range rawMsgs {
+		var msg map[string]json.RawMessage
+		if json.Unmarshal(rm, &msg) != nil || msg == nil {
+			continue
+		}
+		if jsonStringValue(msg["role"]) == "user" {
+			if txt := extractTextForSessionSeed(msg["content"]); txt != "" {
+				return shortTextDigest(txt)
+			}
+		}
+	}
+	return ""
+}
+
+func extractCrossProtoFingerprintFromOpenAIBody(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var root struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if json.Unmarshal(body, &root) != nil || len(root.Messages) == 0 {
+		return ""
+	}
+	return extractFirstUserTextDigestFromMessages(root.Messages)
+}
+
 func extraBodyNeedsSessionID(v any) bool {
 	switch node := v.(type) {
 	case string:
@@ -1694,35 +1833,192 @@ func isEmptyAssistantContent(raw json.RawMessage) bool {
 	return false
 }
 
-func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawMessage) {
-	changed := false
-	decoded := make([]map[string]json.RawMessage, 0, len(rawMsgs))
+// isCleanSimpleMessageFast checks whether a single serialized JSON message object is already
+// strictly Mistral-compliant (only {"role":"system"|"user"|"assistant", "content":"<non-empty-string>"}
+// with no extra keys, no non-string content, no tool_calls, no reasoning, no prefix).
+// For non-trailing messages, returning true lets transformMessages skip full JSON unmarshal/remarshal.
+func isCleanSimpleMessageFast(raw []byte, isLast bool) bool {
+	s := bytes.TrimSpace(raw)
+	n := len(s)
+	if n < 24 || s[0] != '{' || s[n-1] != '}' {
+		return false
+	}
+	i := 1
+	seenRole := false
+	seenContent := false
+	isAssistant := false
+	var contentVal []byte
 
-	usedIDs := map[string]bool{}
-	idMap := map[string]string{}
-	for _, rm := range rawMsgs {
-		var m map[string]json.RawMessage
-		if json.Unmarshal(rm, &m) != nil || m == nil {
+	skipWS := func() {
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+			i++
+		}
+	}
+	scanString := func() (start, end int, ok bool) {
+		if i >= n || s[i] != '"' {
+			return 0, 0, false
+		}
+		i++
+		start = i
+		for i < n {
+			c := s[i]
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if c == '"' {
+				end = i
+				i++
+				return start, end, true
+			}
+			i++
+		}
+		return 0, 0, false
+	}
+
+	for {
+		skipWS()
+		if i < n && s[i] == '}' {
+			i++
+			break
+		}
+		ks, ke, ok := scanString()
+		if !ok {
+			return false
+		}
+		key := s[ks:ke]
+		skipWS()
+		if i >= n || s[i] != ':' {
+			return false
+		}
+		i++
+		skipWS()
+		vs, ve, ok := scanString()
+		if !ok {
+			// Value is not a JSON string (array, null, object, bool, etc.) -> slow path.
+			return false
+		}
+		val := s[vs:ve]
+		if bytes.Equal(key, []byte("role")) {
+			if seenRole {
+				return false
+			}
+			seenRole = true
+			switch {
+			case bytes.Equal(val, []byte("system")), bytes.Equal(val, []byte("user")):
+			case bytes.Equal(val, []byte("assistant")):
+				isAssistant = true
+				if isLast {
+					// Trailing assistant message needs prefix:true handling.
+					return false
+				}
+			default:
+				return false
+			}
+		} else if bytes.Equal(key, []byte("content")) {
+			if seenContent {
+				return false
+			}
+			seenContent = true
+			contentVal = val
+		} else {
+			// Any other field (name, tool_calls, prefix, reasoning_content, etc.) -> slow path.
+			return false
+		}
+		skipWS()
+		if i < n && s[i] == ',' {
+			i++
 			continue
 		}
-		decoded = append(decoded, m)
+		if i < n && s[i] == '}' {
+			i++
+			break
+		}
+		return false
+	}
+	if !seenRole || !seenContent {
+		return false
+	}
+	if isAssistant && (len(contentVal) == 0 || isJSONStringWhitespaceOnly(contentVal)) {
+		return false
+	}
+	return i == n
+}
+
+func isJSONStringWhitespaceOnly(val []byte) bool {
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			continue
+		}
+		if c == '\\' && i+1 < len(val) {
+			next := val[i+1]
+			if next == 'n' || next == 'r' || next == 't' {
+				i++
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawMessage) {
+	if len(rawMsgs) == 0 {
+		return false, rawMsgs
+	}
+
+	// Fast classification: skip full JSON unmarshal/remarshal for already-clean plain text messages.
+	type msgSlot struct {
+		raw       json.RawMessage
+		m         map[string]json.RawMessage
+		cleanFast bool
+		dropped   bool
+		modified  bool
+	}
+	slots := make([]msgSlot, 0, len(rawMsgs))
+	anySlow := false
+	usedIDs := map[string]bool{}
+	idMap := map[string]string{}
+
+	lastIdx := len(rawMsgs) - 1
+	for idx, rm := range rawMsgs {
+		if isCleanSimpleMessageFast(rm, idx == lastIdx) {
+			slots = append(slots, msgSlot{raw: rm, cleanFast: true})
+			continue
+		}
+		var m map[string]json.RawMessage
+		if json.Unmarshal(rm, &m) != nil || m == nil {
+			anySlow = true
+			continue
+		}
+		anySlow = true
+		slots = append(slots, msgSlot{raw: rm, m: m})
 		if !cfg.NormalizeToolCallIDs {
 			continue
 		}
-		var tcList []map[string]json.RawMessage
-		if json.Unmarshal(m["tool_calls"], &tcList) == nil {
-			for _, tc := range tcList {
-				var id string
-				_ = json.Unmarshal(tc["id"], &id)
-				if validMistralToolID.MatchString(id) {
-					usedIDs[id] = true
+		if tcRaw, ok := m["tool_calls"]; ok && len(tcRaw) > 2 {
+			var tcList []map[string]json.RawMessage
+			if json.Unmarshal(tcRaw, &tcList) == nil {
+				for _, tc := range tcList {
+					var id string
+					_ = json.Unmarshal(tc["id"], &id)
+					if validMistralToolID.MatchString(id) {
+						usedIDs[id] = true
+					}
 				}
 			}
 		}
-		var tcid string
-		if json.Unmarshal(m["tool_call_id"], &tcid) == nil && validMistralToolID.MatchString(tcid) {
-			usedIDs[tcid] = true
+		if tcidRaw, ok := m["tool_call_id"]; ok && len(tcidRaw) > 2 {
+			var tcid string
+			if json.Unmarshal(tcidRaw, &tcid) == nil && validMistralToolID.MatchString(tcid) {
+				usedIDs[tcid] = true
+			}
 		}
+	}
+
+	if !anySlow {
+		return false, rawMsgs
 	}
 
 	normalizeID := func(id string, fallbackSeed string) string {
@@ -1750,21 +2046,30 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 		return candidate
 	}
 
-	outMsgs := make([]map[string]json.RawMessage, 0, len(decoded))
+	changed := len(slots) != len(rawMsgs)
+	kept := make([]*msgSlot, 0, len(slots))
 
-	for idx, m := range decoded {
+	for idx := range slots {
+		slot := &slots[idx]
+		if slot.cleanFast {
+			kept = append(kept, slot)
+			continue
+		}
+		m := slot.m
 		var role string
 		_ = json.Unmarshal(m["role"], &role)
 
 		if role == "developer" {
 			role = "system"
 			m["role"] = json.RawMessage(`"system"`)
+			slot.modified = true
 			changed = true
 		}
 
 		if cRaw, ok := m["content"]; ok {
 			if cleanC, cChanged := sanitizeContentParts(cRaw); cChanged {
 				m["content"] = cleanC
+				slot.modified = true
 				changed = true
 			}
 		}
@@ -1773,28 +2078,32 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 		case "system":
 			if _, hasContent := m["content"]; !hasContent || string(bytes.TrimSpace(m["content"])) == "null" {
 				m["content"] = json.RawMessage(`""`)
+				slot.modified = true
 				changed = true
 			}
 			for k := range m {
 				if k != "role" && k != "content" {
 					delete(m, k)
+					slot.modified = true
 					changed = true
 				}
 			}
-			outMsgs = append(outMsgs, m)
+			kept = append(kept, slot)
 
 		case "user":
 			if _, hasContent := m["content"]; !hasContent || string(bytes.TrimSpace(m["content"])) == "null" {
 				m["content"] = json.RawMessage(`""`)
+				slot.modified = true
 				changed = true
 			}
 			for k := range m {
 				if k != "role" && k != "content" {
 					delete(m, k)
+					slot.modified = true
 					changed = true
 				}
 			}
-			outMsgs = append(outMsgs, m)
+			kept = append(kept, slot)
 
 		case "assistant":
 			hadReasoningField := false
@@ -1808,6 +2117,7 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 				for _, rf := range messageReasoningFields {
 					delete(m, rf)
 				}
+				slot.modified = true
 				changed = true
 				if cfg.ConvertThinkingHistory && strings.TrimSpace(think) != "" {
 					cTrim := bytes.TrimSpace(m["content"])
@@ -1849,6 +2159,7 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 				if json.Unmarshal(tcRaw, &tcList) == nil {
 					if len(tcList) == 0 {
 						delete(m, "tool_calls")
+						slot.modified = true
 						changed = true
 					} else {
 						hasToolCalls = true
@@ -1870,6 +2181,7 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 						}
 						if tcModified {
 							m["tool_calls"], _ = marshalNoEscape(tcList)
+							slot.modified = true
 							changed = true
 						}
 					}
@@ -1879,21 +2191,24 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 			for k := range m {
 				if k != "role" && k != "content" && k != "tool_calls" && k != "prefix" {
 					delete(m, k)
+					slot.modified = true
 					changed = true
 				}
 			}
 
 			if _, hasContent := m["content"]; !hasContent {
 				m["content"] = json.RawMessage(`""`)
+				slot.modified = true
 				changed = true
 			}
 
-			if idx < len(decoded)-1 && !hasToolCalls && isEmptyAssistantContent(m["content"]) {
+			if idx < len(slots)-1 && !hasToolCalls && isEmptyAssistantContent(m["content"]) {
+				slot.dropped = true
 				changed = true
 				continue
 			}
 
-			outMsgs = append(outMsgs, m)
+			kept = append(kept, slot)
 
 		case "tool":
 			var origID string
@@ -1901,35 +2216,54 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 			normID := normalizeID(origID, "tool_"+strconv.Itoa(idx))
 			if normID != origID {
 				m["tool_call_id"], _ = marshalNoEscape(normID)
+				slot.modified = true
 				changed = true
 			}
 			if _, hasContent := m["content"]; !hasContent || string(bytes.TrimSpace(m["content"])) == "null" {
 				m["content"] = json.RawMessage(`""`)
+				slot.modified = true
 				changed = true
 			}
 			for k := range m {
 				if k != "role" && k != "content" && k != "tool_call_id" && k != "name" {
 					delete(m, k)
+					slot.modified = true
 					changed = true
 				}
 			}
-			outMsgs = append(outMsgs, m)
+			kept = append(kept, slot)
 
 		default:
-			outMsgs = append(outMsgs, m)
+			kept = append(kept, slot)
 		}
 	}
 
-	for i, m := range outMsgs {
+	for i, slot := range kept {
+		if slot.cleanFast {
+			// A cleanFast assistant message could become the trailing message only if later messages were dropped.
+			if i == len(kept)-1 && bytes.Contains(slot.raw, []byte(`"assistant"`)) {
+				var m map[string]json.RawMessage
+				if json.Unmarshal(slot.raw, &m) == nil && jsonStringValue(m["role"]) == "assistant" {
+					m["prefix"] = json.RawMessage(`true`)
+					slot.m = m
+					slot.cleanFast = false
+					slot.modified = true
+					changed = true
+				}
+			}
+			continue
+		}
+		m := slot.m
 		var role string
 		_ = json.Unmarshal(m["role"], &role)
 		if role != "assistant" {
 			continue
 		}
-		isLast := i == len(outMsgs)-1
+		isLast := i == len(kept)-1
 		if !isLast {
 			if _, hasPrefix := m["prefix"]; hasPrefix {
 				delete(m, "prefix")
+				slot.modified = true
 				changed = true
 			}
 		} else {
@@ -1938,10 +2272,12 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 				var pfx bool
 				if json.Unmarshal(m["prefix"], &pfx) != nil || !pfx {
 					m["prefix"] = json.RawMessage(`true`)
+					slot.modified = true
 					changed = true
 				}
 			} else if _, hasPrefix := m["prefix"]; hasPrefix {
 				delete(m, "prefix")
+				slot.modified = true
 				changed = true
 			}
 		}
@@ -1950,10 +2286,13 @@ func transformMessages(rawMsgs []json.RawMessage, cfg Config) (bool, []json.RawM
 	if !changed {
 		return false, rawMsgs
 	}
-	res := make([]json.RawMessage, 0, len(outMsgs))
-	for _, m := range outMsgs {
-		b, err := marshalNoEscape(m)
-		if err == nil {
+	res := make([]json.RawMessage, 0, len(kept))
+	for _, slot := range kept {
+		if !slot.modified {
+			res = append(res, slot.raw)
+			continue
+		}
+		if b, err := marshalNoEscape(slot.m); err == nil {
 			res = append(res, b)
 		}
 	}

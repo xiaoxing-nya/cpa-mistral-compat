@@ -1,4 +1,4 @@
-# cpa-mistral-compat (v0.3.0)
+# cpa-mistral-compat (v0.3.1)
 
 CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容插件。
 
@@ -26,7 +26,7 @@ CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容�
    - **完整官方 `metadata` 画像与泄露清洗**：自动补全 `call_source: "vibe_code"`、`host_kind: "local"`、`agent_entrypoint: "cli"`、`client_name: "vibe_rs"`、`agent_version`/`client_version`/`version`、`os`/`arch`/`os_version`、`session_id`、`parent_session_id`（分叉会话时）；按对话末尾角色动态判定 `call_type`（用户提问首轮 `main_call`，工具续轮 `secondary_call`）并按当前用户轮次生成稳定 `message_id` UUID；自动清理非 Vibe 泄露字段（如 Claude Code 的 `metadata.user_id`）以及会触发 422 的空值/`null`；
    - **工具调用默认行为**：存在非空 `tools` 且未显式指定 `parallel_tool_calls` 时，自动按官方 Vibe 习惯补上 `parallel_tool_calls: true`；
    - **默认额外请求体（`extra_body`）与 `${sessionId}` 展开**：默认合并 `{"metadata":{"call_source":"vibe_code"},"prompt_cache_key":"${sessionId}"}`（不覆盖已有非空值；设 `extra_body: {}` 可关闭）；`${sessionId}` 按 客户端会话头 → 源请求体 → CPA 宿主会话元数据 → 会话内容根 UUID 优先级自动解析；
-   - 配合 CPA 渠道配置 `headers: { x-affinity: "$CPA-SESSION-ID" }` 可进一步同步官方 pod 缓存粘性路由；插件设置面板全部配置项均提供中英双语通俗说明。
+   - 插件在 `request.intercept_after` 同步写入无前缀的 36 位根会话 UUID 到 `X-Affinity` 头（分叉会话优先取 `parent_session_id`），在 CPA 渠道配置 `headers: { x-affinity: "$X-Affinity" }` 即可干净透传（避免 `$CPA-SESSION-ID` 泄露 `claude:` / `lcp:v1:` 等内部前缀）；非 Mistral 渠道在 `intercept_after` 跳过 Base64 请求体解码，大上下文消息走单条零分配快路径；插件设置面板全部配置项均提供中英双语通俗说明。
 7. **C ABI 安全与无锁配置热重载**：
    - 所有 C 导出入口均有 `defer recover()` 捕获 panic，限制请求体上限并使用原子读写的宿主回调表与带 `NULL` 检查的 `cpa_copy_out`；
    - 配置通过 `atomic.Pointer` 无锁读取，非法 YAML 在 `plugin.reconfigure` 时返回 `invalid_config` 并保留原配置，空配置重置为默认值。
