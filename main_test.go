@@ -820,8 +820,8 @@ func TestRequestInterceptAfter_VibeUserAgentEmulationAndBilingualConfigFields(t 
 	if err := json.Unmarshal(regEnv.Result, &reg); err != nil {
 		t.Fatal(err)
 	}
-	if reg.Metadata.Version != "0.3.4" {
-		t.Fatalf("version = %q, want 0.3.4", reg.Metadata.Version)
+	if reg.Metadata.Version != "0.3.5" {
+		t.Fatalf("version = %q, want 0.3.5", reg.Metadata.Version)
 	}
 	seenFields := map[string]configField{}
 	for _, f := range reg.Metadata.ConfigFields {
@@ -2043,6 +2043,26 @@ func TestAudit5_HostManagedPromptCacheKeyAndSessionPriority(t *testing.T) {
 	_ = json.Unmarshal(pr5.Body, &out5)
 	if out5["metadata"].(map[string]any)["session_id"] != wantAff {
 		t.Fatalf("Responses metadata.session_id = %v, want %q", out5["metadata"].(map[string]any)["session_id"], wantAff)
+	}
+
+	// 6. Cross-protocol Responses with overlong (>64 char) prompt_cache_key:
+	//    request.intercept_after hashes source prompt_cache_key to 36 chars to prevent 422 when host forwards it.
+	overlongPCK := strings.Repeat("r", 80)
+	wantHashedPCK := sanitizeClientSessionID(overlongPCK)
+	iaEnv6 := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "openai-response", "ToFormat": "openai", "Model": "zai-glm-5-4", "RequestedModel": "zai-glm-5-4",
+		"Body":     []byte(`{"model":"zai-glm-5-4","prompt_cache_key":"` + overlongPCK + `","input":"overlong pck"}`),
+		"Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	var iaResp6 requestInterceptResp
+	_ = json.Unmarshal(iaEnv6.Result, &iaResp6)
+	if len(iaResp6.Body) == 0 {
+		t.Fatal("expected intercept_after to hash overlong (>64 char) Responses source prompt_cache_key")
+	}
+	var src6 map[string]any
+	_ = json.Unmarshal(iaResp6.Body, &src6)
+	if src6["prompt_cache_key"] != wantHashedPCK || len(wantHashedPCK) != 36 {
+		t.Fatalf("Responses overlong prompt_cache_key = %v, want 36-char hash %q", src6["prompt_cache_key"], wantHashedPCK)
 	}
 }
 

@@ -1320,6 +1320,15 @@ func TestAudit_NonReasoningThinkingGuard_ImageBudgets_MetadataTypes_AndToolChoic
 		t.Fatalf("zai-glm-5-3 should replace image_url with [Image]: %s", outNoVis)
 	}
 
+	//    a2) GLM 5.4 (zai-glm-5-4, glm-5.4): vision-capable, preserves image_url parts untouched
+	for _, m := range []string{"zai-glm-5-4", "glm-5.4"} {
+		glm54Req := []byte(`{"model":"` + m + `","messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}`)
+		outGLM54, _ := TransformMistralChatRequest(glm54Req, m, DefaultConfig())
+		if !strings.Contains(string(outGLM54), `"type":"image_url"`) || strings.Contains(string(outGLM54), `[Image]`) {
+			t.Fatalf("%s should preserve image_url input, got: %s", m, outGLM54)
+		}
+	}
+
 	//    b) 8-image capped models (mistral-small-2603, zai-glm-5-3-flash): 10 images -> 2 oldest replaced, 8 newest kept
 	var tenParts []string
 	for i := 0; i < 10; i++ {
@@ -1678,6 +1687,8 @@ func TestAudit3_UnifiedModelProfilesEmptyFileAndSSELineScan(t *testing.T) {
 		allowHigh   bool
 	}{
 		{"deepseek-v4-1-flash-1017", false, false, -1, false, true},
+		{"zai-glm-5-4", false, false, -1, false, true},
+		{"glm-5.4", false, false, -1, false, true},
 		{"zai-glm-5-3-flash", false, false, 8, false, true},
 		{"zai-glm-5-2", false, true, 0, true, true},
 		{"zai-glm-5-3", false, true, 0, false, true},
@@ -1910,29 +1921,40 @@ func TestAudit5_SessionPriorityAlignmentAndHostManagedPromptCacheKey(t *testing.
 		t.Fatalf("X-Session-Affinity should outrank X-Client-Request-Id, got %q", got)
 	}
 
-	// 2. Client/host-supplied prompt_cache_key is preserved verbatim in both Vibe and non-Vibe modes,
-	//    while Vibe emulation still derives a clean 36-char UUID for metadata.session_id.
-	overlong := strings.Repeat("k", 96)
-	rawOverlong := []byte(`{"model":"mistral-large-4","prompt_cache_key":"` + overlong + `","messages":[{"role":"user","content":"hi"}]}`)
-
+	// 2. Normal-length (<=64 char) prompt_cache_key is preserved verbatim for host management,
+	//    while overlong (>64 char) keys are deterministically hashed to 36 chars in BOTH Vibe & non-Vibe modes to prevent 422.
+	shortKey := strings.Repeat("s", 64)
+	rawShort := []byte(`{"model":"mistral-large-4","prompt_cache_key":"` + shortKey + `","messages":[{"role":"user","content":"hi"}]}`)
 	cfgNoVibe := DefaultConfig()
 	cfgNoVibe.EmulateVibeClient = false
 	cfgNoVibe.ExtraBody = map[string]any{}
+	if outShort, chgShort := TransformMistralChatRequest(rawShort, "mistral-large-4", cfgNoVibe); chgShort {
+		t.Fatalf("expected <=64-char prompt_cache_key untouched in non-Vibe mode, got: %s", outShort)
+	}
+
+	overlong := strings.Repeat("k", 96)
+	rawOverlong := []byte(`{"model":"mistral-large-4","prompt_cache_key":"` + overlong + `","messages":[{"role":"user","content":"hi"}]}`)
+	wantHashed := sanitizeClientSessionID(overlong)
 	outNoVibe, chgNoVibe := TransformMistralChatRequest(rawOverlong, "mistral-large-4", cfgNoVibe)
-	if chgNoVibe {
-		t.Fatalf("expected non-Vibe mode to leave prompt_cache_key untouched, got: %s", outNoVibe)
+	if !chgNoVibe {
+		t.Fatal("expected overlong (>64 char) prompt_cache_key hashed in non-Vibe mode to prevent 422")
+	}
+	var parsedNoVibe map[string]any
+	_ = json.Unmarshal(outNoVibe, &parsedNoVibe)
+	if parsedNoVibe["prompt_cache_key"] != wantHashed || len(wantHashed) != 36 {
+		t.Fatalf("non-Vibe overlong prompt_cache_key = %v, want 36-char hash %q", parsedNoVibe["prompt_cache_key"], wantHashed)
 	}
 
 	outVibe, chgVibe := TransformMistralChatRequest(rawOverlong, "mistral-large-4", DefaultConfig())
 	if !chgVibe {
-		t.Fatal("expected Vibe transform to populate metadata")
+		t.Fatal("expected Vibe transform to hash overlong prompt_cache_key and populate metadata")
 	}
 	var parsedVibe map[string]any
 	_ = json.Unmarshal(outVibe, &parsedVibe)
 	metaVibe, _ := parsedVibe["metadata"].(map[string]any)
-	wantVibeOverlong := NormalizeToVibeUUID(sanitizeClientSessionID(overlong))
-	if parsedVibe["prompt_cache_key"] != overlong {
-		t.Fatalf("expected prompt_cache_key preserved verbatim for host management, got %v", parsedVibe["prompt_cache_key"])
+	wantVibeOverlong := NormalizeToVibeUUID(wantHashed)
+	if parsedVibe["prompt_cache_key"] != wantHashed {
+		t.Fatalf("Vibe overlong prompt_cache_key = %v, want 36-char hash %q", parsedVibe["prompt_cache_key"], wantHashed)
 	}
 	if metaVibe["session_id"] != wantVibeOverlong {
 		t.Fatalf("Vibe metadata.session_id = %v, want %q", metaVibe["session_id"], wantVibeOverlong)

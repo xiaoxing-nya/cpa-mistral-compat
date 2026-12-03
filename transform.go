@@ -291,6 +291,9 @@ var modelCapabilities = []modelProfile{
 	// DeepSeek: supports none, low, high, xhigh, max; unlimited vision.
 	{pattern: "*deepseek*", effortRestricted: true, effortLevels: []string{"none", "low", "high", "xhigh", "max"}, vision: true, maxImages: -1},
 
+	// GLM 5.4 (zai-glm-5-4, glm-5-4, glm-5.4): vision-capable; must precede *zai-glm* / *glm-5*.
+	{pattern: "*glm-5?4*", effortRestricted: true, effortLevels: []string{"low", "high", "max"}, vision: true, maxImages: -1},
+
 	// GLM 5.3 Flash: vision-capable with <= 8 images cap; must precede *glm-5?3* / *zai-glm* / *glm-5*.
 	{pattern: "*glm-5?3-flash*", effortRestricted: true, effortLevels: []string{"low", "high", "max"}, vision: true, maxImages: maxMistralCappedImages},
 
@@ -751,6 +754,19 @@ func sanitizeTopLevelProtocolFields(root map[string]json.RawMessage, targetModel
 					changed = true
 				} else if soChanged {
 					root["stream_options"], _ = marshalNoEscape(so)
+					changed = true
+				}
+			}
+		}
+	}
+
+	// 3a. Guard overlong (>64 char) prompt_cache_key with deterministic 36-char UUID hash to prevent Mistral 422,
+	//     while preserving normal-length keys verbatim and never injecting missing keys (host manages prompt_cache_key).
+	if pckRaw, hasPCK := root["prompt_cache_key"]; hasPCK {
+		if existingPCK := jsonStringValuePreserveCase(pckRaw); len(existingPCK) > 64 {
+			if hashed := sanitizeClientSessionID(existingPCK); hashed != "" && hashed != existingPCK {
+				if enc, err := marshalNoEscape(hashed); err == nil {
+					root["prompt_cache_key"] = enc
 					changed = true
 				}
 			}
@@ -1438,6 +1454,42 @@ func extractClaudeMetadataSessionID(userID string) string {
 		return strings.TrimSpace(m[1])
 	}
 	return ""
+}
+
+// sanitizeOverlongSourcePromptCacheKey hashes an existing top-level prompt_cache_key inside a
+// cross-protocol source payload (e.g. OpenAI Responses) ONLY when its length exceeds 64 chars,
+// preventing Mistral 422 if CPA host forwards it via support-prompt-cache-key. Normal-length keys
+// are left completely untouched.
+func sanitizeOverlongSourcePromptCacheKey(body []byte) ([]byte, bool) {
+	if len(body) == 0 || !bytes.Contains(body, []byte(`"prompt_cache_key"`)) {
+		return body, false
+	}
+	var root map[string]json.RawMessage
+	if json.Unmarshal(body, &root) != nil || root == nil {
+		return body, false
+	}
+	pckRaw, hasPCK := root["prompt_cache_key"]
+	if !hasPCK {
+		return body, false
+	}
+	existing := jsonStringValuePreserveCase(pckRaw)
+	if len(existing) <= 64 {
+		return body, false
+	}
+	hashed := sanitizeClientSessionID(existing)
+	if hashed == "" || hashed == existing {
+		return body, false
+	}
+	enc, err := marshalNoEscape(hashed)
+	if err != nil {
+		return body, false
+	}
+	root["prompt_cache_key"] = enc
+	out, err := marshalNoEscape(root)
+	if err != nil {
+		return body, false
+	}
+	return out, true
 }
 
 func extractClaudeMetadataSessionFromRoot(root map[string]json.RawMessage) string {

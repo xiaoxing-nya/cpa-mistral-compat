@@ -24,7 +24,7 @@ const (
 	abiVersion             uint32 = 1
 	schemaVersion          uint32 = 7
 	pluginName                    = "cpa-mistral-compat"
-	pluginVersion                 = "0.3.4"
+	pluginVersion                 = "0.3.5"
 	defaultMaxRequestBytes        = 64 << 20  // 64 MiB default inbound request cap
 	hardMaxRequestBytes           = 256 << 20 // 256 MiB hard ceiling (safe for C.int & OOM guard)
 	maxHostResponseBytes          = 64 << 20  // 64 MiB cap on host callback responses (safe for C.int)
@@ -1169,8 +1169,14 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 			setRespHeader("X-Affinity", rootUUID)
 		}
 		var outBody []byte
-		if len(reqBody) > 0 {
-			if out, changed := StripUnsupportedSourceThinking(reqBody, srcFmt, req.Model, req.RequestedModel); changed {
+		workingBody := reqBody
+		if len(workingBody) > 0 {
+			if out, changed := StripUnsupportedSourceThinking(workingBody, srcFmt, req.Model, req.RequestedModel); changed {
+				workingBody = out
+				outBody = out
+			}
+			if out, changed := sanitizeOverlongSourcePromptCacheKey(workingBody); changed {
+				workingBody = out
 				outBody = out
 			}
 		}

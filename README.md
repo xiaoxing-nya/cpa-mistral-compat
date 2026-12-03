@@ -1,4 +1,4 @@
-# cpa-mistral-compat (v0.3.4)
+# cpa-mistral-compat (v0.3.5)
 
 CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容与官方 Vibe 客户端模拟插件，面向**零配置开箱即用**设计。
 
@@ -48,7 +48,7 @@ CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容�
    - `tool_call_id` 确定性哈希归一化为 9 位字母数字 `[A-Za-z0-9]{9}`；
    - 修正 `assistant.prefix` 约束；
    - 递归将 Gemini 工具参数及 `response_format.json_schema.schema` 中的全大写类型（`OBJECT`/`STRING` 等）及 `nullable` 规范化为标准 JSON Schema（同时清除 `strict: null`）；
-   - 将跨协议附件 `type: "file"` 转换为 Mistral 原生 `type: "document_url"` 或 `type: "image_url"`（含裸 base64 自动补 `data:<mime>;base64,`）；对齐官方 Vibe 的多模态预算保护：纯文本模型（`zai-glm-5*`/`glm-5*` 非 flash、`codestral*`、`voxtral*`）自动将历史/输入图片替换为 `[Image]`，8 图上限模型（`mistral-small*`、`mistral-medium*`、`magistral-*`、`mistral-vibe-*`、`mistral-large-2512`、`zai-glm-5-3-flash` 等）自动保留最近 8 张图片并将更早图片替换为提示文本。
+   - 将跨协议附件 `type: "file"` 转换为 Mistral 原生 `type: "document_url"` 或 `type: "image_url"`（含裸 base64 自动补 `data:<mime>;base64,`）；对齐官方 Vibe 的多模态预算保护：纯文本模型（`zai-glm-5-2`/`zai-glm-5-3` 等非视觉 GLM-5、`codestral*`、`voxtral*`）自动将历史/输入图片替换为 `[Image]`，支持图片的模型（`zai-glm-5-4`/`glm-5.4`、`mistral-large-4*`、`*deepseek*` 等）原样保留图片，8 图上限模型（`mistral-small*`、`mistral-medium*`、`magistral-*`、`mistral-vibe-*`、`mistral-large-2512`、`zai-glm-5-3-flash` 等）自动保留最近 8 张图片并将更早图片替换为提示文本。
 4. **基于选中凭证的精准隔离（不与其他渠道打架）**：
    - 通过 `host.auth.list` + `host.auth.models`（并发单飞互斥刷新）识别 Mistral 凭证的 `id` / `auth_index`，并在 `request.intercept_after` 校验宿主传入的 `selected_auth_id` / `selected_auth_index`（`before` 阶段保持 `omit_body_before: true` 零拷贝）。非 Mistral 凭证（如 `cline-pass` 等）的请求哪怕模型名或别名完全相同也会零改动直接放行。
 5. **不支持的推理档位自动使用上游默认值**：
@@ -57,7 +57,7 @@ CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容�
    - **官方 `User-Agent` 伪装**：在 `request.intercept_after` 命中 Mistral 凭证（含同协议与跨协议）时，自动将出站 `User-Agent` 设为 `mistral-client-python/Mistral-Vibe/<vibe_version>`（默认 `3.1.5`；真实官方 Vibe 客户端 UA 原样保留，CPA 渠道 `headers.User-Agent` 仍可覆写）；
    - **完整官方 `metadata` 画像与泄露清洗**：自动补全 `call_source: "vibe_code"`、`host_kind: "local"`、`agent_entrypoint: "cli"`、`client_name: "vibe_rs"`、`agent_version`/`client_version`/`version`、`os`/`arch`/`os_version`、`session_id`、`parent_session_id`（分叉会话时）；按对话末尾角色动态判定 `call_type`（用户提问首轮 `main_call`，工具续轮 `secondary_call`）并按当前用户轮次生成稳定 `message_id` UUID；自动清理非 Vibe 泄露字段（如 Claude Code 的 `metadata.user_id`）以及会触发 422 的空值/`null`；
    - **工具调用默认行为**：存在非空 `tools` 且未显式指定 `parallel_tool_calls` 时，自动按官方 Vibe 习惯补上 `parallel_tool_calls: true`；
-   - **统一会话 ID 与 `X-Affinity`（`prompt_cache_key` 由宿主管理）**：按与 CPA 宿主一致的优先级（`X-Claude-Code-Session-Id` → Claude `metadata.user_id` → 通用会话头含 `X-Session-Affinity`/`X-Client-Request-Id` 等 → 请求体 `session_id`/`sessionId`/`metadata.session_id`/`prompt_cache_key`/`conversation` → CPA 宿主元数据 → 会话内容根 UUID）自动解析会话 ID，并统一归一化为 36 位 Vibe UUID 写入 `metadata.session_id` 与 `X-Affinity` 头；插件不再注入或改写 `prompt_cache_key`，统一交由 CPA 宿主渠道的 `support-prompt-cache-key` 管理；
+   - **统一会话 ID 与 `X-Affinity`（`prompt_cache_key` 由宿主管理）**：按与 CPA 宿主一致的优先级（`X-Claude-Code-Session-Id` → Claude `metadata.user_id` → 通用会话头含 `X-Session-Affinity`/`X-Client-Request-Id` 等 → 请求体 `session_id`/`sessionId`/`metadata.session_id`/`prompt_cache_key`/`conversation` → CPA 宿主元数据 → 会话内容根 UUID）自动解析会话 ID，并统一归一化为 36 位 Vibe UUID 写入 `metadata.session_id` 与 `X-Affinity` 头；插件不自动注入、不改写正常长度（≤64 字符）的 `prompt_cache_key`，统一交由 CPA 宿主渠道的 `support-prompt-cache-key` 管理（仅对超长 >64 字符的 `prompt_cache_key` 做确定性 36 位哈希截断防 422）；
    - 非 Mistral 渠道在 `intercept_after` 跳过 Base64 请求体解码，大上下文消息走单条零分配快路径；面板全部配置项提供中英双语通俗说明。
 7. **C ABI 安全与无锁配置热重载**：
    - 所有 C 导出入口均有 `defer recover()` 捕获 panic，限制请求体上限并使用原子读写的宿主回调表与带 `NULL` 检查的 `cpa_copy_out`；
@@ -68,7 +68,7 @@ CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容�
 |---|---|---|
 | `*deepseek*` | `none`、`low`、`high`、`xhigh`、`max` | 剥离 `reasoning_effort`（使用上游默认） |
 | `*glm-5?2*`（`zai-glm-5-2`、`glm-5-2`、`glm-5.2`） | `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` | 剥离 `reasoning_effort`（使用上游默认） |
-| `*glm-5?3*` / `*zai-glm*` / `*glm-5*`（`zai-glm-5-3`、`zai-glm-5-3-flash`、`zai-glm-5`、`zai-glm-latest`、`glm-5-latest`） | `low`、`high`、`max` | 剥离 `reasoning_effort`（使用上游默认） |
+| `*glm-5?4*` / `*glm-5?3*` / `*zai-glm*` / `*glm-5*`（`zai-glm-5-4`、`zai-glm-5-3`、`zai-glm-5-3-flash`、`zai-glm-5`、`zai-glm-latest`、`glm-5-latest`） | `low`、`high`、`max` | 剥离 `reasoning_effort`（使用上游默认） |
 | `mistral-large-4*`、`mistral-large-latest` | `low`、`medium`、`high` | 剥离 `reasoning_effort`（使用上游默认） |
 | `mistral-small-2603*`、`mistral-small-4*`、`mistral-small-latest`、`mistral-medium*`、`magistral-*`、`mistral-vibe-*` | `none`、`high` | 剥离 `reasoning_effort`（使用上游默认） |
 | `mistral-large*`（旧版 `2407`/`2411`/`2512`）、`codestral*`、`ministral*`、`mistral-code*`、`voxtral*` | *（不支持）* | 剥离 `reasoning_effort` |
