@@ -24,7 +24,7 @@ const (
 	abiVersion             uint32 = 1
 	schemaVersion          uint32 = 7
 	pluginName                    = "cpa-mistral-compat"
-	pluginVersion                 = "0.3.5"
+	pluginVersion                 = "0.3.6"
 	defaultMaxRequestBytes        = 64 << 20  // 64 MiB default inbound request cap
 	hardMaxRequestBytes           = 256 << 20 // 256 MiB hard ceiling (safe for C.int & OOM guard)
 	maxHostResponseBytes          = 64 << 20  // 64 MiB cap on host callback responses (safe for C.int)
@@ -463,7 +463,7 @@ func buildRegistration() ([]byte, error) {
 					Name:        "emulate_vibe_client",
 					Type:        "boolean",
 					Default:     defCfg.EmulateVibeClient,
-					Description: "开启官方 Vibe 客户端模拟（开箱即用）：自动伪装官方 User-Agent、补全完整 Vibe metadata、写入 36 位 UUID X-Affinity 会话头，并在有工具时默认开启 parallel_tool_calls（prompt_cache_key 交由 CPA 宿主渠道管理）。关闭后仅做 Mistral 协议格式兼容。 | Emulate official Mistral Vibe CLI (out-of-the-box): spoof official User-Agent, populate full Vibe metadata, set 36-char UUID X-Affinity header, and default parallel_tool_calls: true when tools exist (prompt_cache_key remains managed by the CPA host). Turn off for wire-format compatibility only.",
+					Description: "开启官方 Vibe 客户端模拟（开箱即用）：自动伪装官方 User-Agent、补全完整 Vibe metadata、写入 36 位 UUID X-Affinity 会话头，并在有工具时默认开启 parallel_tool_calls（prompt_cache_key 交由 CPA 宿主渠道管理，插件仅对超长 >64 字符的键做 36 位确定性哈希防 422）。关闭后仅做 Mistral 协议格式兼容。 | Emulate official Mistral Vibe CLI (out-of-the-box): spoof official User-Agent, populate full Vibe metadata, set 36-char UUID X-Affinity header, and default parallel_tool_calls: true when tools exist (prompt_cache_key remains managed by the CPA host; only overlong >64-char keys are hashed to 36 chars to prevent 422). Turn off for wire-format compatibility only.",
 				},
 				{
 					Name:        "vibe_version",
@@ -801,18 +801,54 @@ func hasAnyCrossProtoMistralTarget(fromFmt, model string) bool {
 	return false
 }
 
-func getCrossProtoMistralTarget(fromFmt, model, fp string) (crossProtoTargetInfo, bool) {
+func crossProtoSessionMatches(entrySID, wantSID string) bool {
+	if wantSID == "" || entrySID == "" {
+		return true
+	}
+	if entrySID == wantSID {
+		return true
+	}
+	return NormalizeToVibeUUID(entrySID) == NormalizeToVibeUUID(wantSID)
+}
+
+func extractBodySessionHintForCrossProto(body []byte) string {
+	// Cheap pre-scan: avoid full JSON unmarshal on translated OpenAI bodies that carry no session hint.
+	if len(body) == 0 || (!bytes.Contains(body, []byte(`"session`)) &&
+		!bytes.Contains(body, []byte(`"thread_id"`)) &&
+		!bytes.Contains(body, []byte(`"threadId"`)) &&
+		!bytes.Contains(body, []byte(`"task_id"`)) &&
+		!bytes.Contains(body, []byte(`"taskId"`)) &&
+		!bytes.Contains(body, []byte(`"prompt_cache_key"`)) &&
+		!bytes.Contains(body, []byte(`"promptCacheKey"`)) &&
+		!bytes.Contains(body, []byte(`"conversation`)) &&
+		!bytes.Contains(body, []byte(`"chat_id"`)) &&
+		!bytes.Contains(body, []byte(`"user_id"`))) {
+		return ""
+	}
+	claudeSID, bodySID := extractBodySessionIDs(body)
+	if claudeSID != "" {
+		return sanitizeClientSessionID(claudeSID)
+	}
+	return sanitizeClientSessionID(bodySID)
+}
+
+func getCrossProtoMistralTarget(fromFmt, model, fp, wantSessionID string) (crossProtoTargetInfo, bool) {
 	fpKey := crossProtoTargetKeyWithFP(fromFmt, model, fp)
 	if fpKey == "" {
 		return crossProtoTargetInfo{}, false
 	}
 	now := time.Now()
 	// Fast path: already-consumed single live entry (e.g. paired second normalize) is read-only under RLock.
+	// When the translated body still carries an explicit session hint, cross-check it before reusing or
+	// consuming an interleaved session's entry.
 	crossProtoMu.RLock()
 	if queue, ok := crossProtoMistralTargets[fpKey]; ok && len(queue) == 1 &&
 		queue[0].remaining == 0 && now.Sub(queue[0].ts) <= crossProtoTargetTTL {
 		entry := queue[0]
 		crossProtoMu.RUnlock()
+		if !crossProtoSessionMatches(entry.sessionID, wantSessionID) {
+			return crossProtoTargetInfo{upstreamModel: entry.upstreamModel, sessionID: wantSessionID}, true
+		}
 		return entry, true
 	}
 	crossProtoMu.RUnlock()
@@ -835,13 +871,31 @@ func getCrossProtoMistralTarget(fromFmt, model, fp string) (crossProtoTargetInfo
 	if idx > 0 {
 		queue = queue[idx:]
 	}
-	entry := queue[0]
+	pickIdx := 0
+	if wantSessionID != "" {
+		matched := -1
+		for i := range queue {
+			if crossProtoSessionMatches(queue[i].sessionID, wantSessionID) {
+				matched = i
+				break
+			}
+		}
+		if matched < 0 {
+			// Translated body carries an explicit session ID that disagrees with every queued entry
+			// (e.g. A's paired second normalize arrived after B evicted A): do NOT consume B's slot
+			// or hijack B's session_id; keep upstreamModel target and honor A's own body session ID.
+			return crossProtoTargetInfo{upstreamModel: queue[0].upstreamModel, sessionID: wantSessionID}, true
+		}
+		pickIdx = matched
+	}
+	entry := queue[pickIdx]
 	if len(queue) > 1 {
 		if entry.remaining > 1 {
-			queue[0].remaining--
+			queue[pickIdx].remaining--
 			crossProtoMistralTargets[fpKey] = queue
 		} else {
-			crossProtoMistralTargets[fpKey] = queue[1:]
+			queue = append(queue[:pickIdx], queue[pickIdx+1:]...)
+			crossProtoMistralTargets[fpKey] = queue
 		}
 	} else {
 		// Single-entry queue: decrement remaining to 0 so the next distinct session with the same
@@ -1221,7 +1275,8 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 			return emptyPayloadEnvelope, nil
 		}
 		fp := extractCrossProtoFingerprintFromOpenAIBody(reqBody)
-		targetInfo, ok := getCrossProtoMistralTarget(fromFmt, req.Model, fp)
+		bodySessionHint := extractBodySessionHintForCrossProto(reqBody)
+		targetInfo, ok := getCrossProtoMistralTarget(fromFmt, req.Model, fp, bodySessionHint)
 		if !ok {
 			return emptyPayloadEnvelope, nil
 		}

@@ -1,4 +1,4 @@
-# cpa-mistral-compat (v0.3.5)
+# cpa-mistral-compat (v0.3.6)
 
 CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容与官方 Vibe 客户端模拟插件，面向**零配置开箱即用**设计。
 
@@ -22,7 +22,7 @@ CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容�
 ### 面板配置（仅 3 项，默认即最佳）
 | 配置项 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `emulate_vibe_client` | `boolean` | `true` | 总开关。开启时自动伪装官方 Vibe `User-Agent`、补齐完整 Vibe `metadata`（含 `call_source: "vibe_code"` 与动态 `call_type`/`message_id`）、写入无前缀 36 位 UUID `X-Affinity` 头，并在存在工具时默认 `parallel_tool_calls: true`（`prompt_cache_key` 交由 CPA 宿主管理）。关闭后彻底退回纯 Mistral 协议格式兼容，不注入任何 Vibe 字段。 |
+| `emulate_vibe_client` | `boolean` | `true` | 总开关。开启时自动伪装官方 Vibe `User-Agent`、补齐完整 Vibe `metadata`（含 `call_source: "vibe_code"` 与动态 `call_type`/`message_id`）、写入无前缀 36 位 UUID `X-Affinity` 头，并在存在工具时默认 `parallel_tool_calls: true`（`prompt_cache_key` 交由 CPA 宿主管理，插件仅对超长 >64 字符的键做 36 位确定性哈希防 422）。关闭后彻底退回纯 Mistral 协议格式兼容，不注入任何 Vibe 字段。 |
 | `vibe_version` | `string` | `"3.1.5"` | 模拟的官方 Vibe 版本号，同步应用于 `User-Agent` 和 `metadata` 版本字段（留空回退默认；禁止包含空白或控制字符）。 |
 | `providers` | `array` | `[]` | 额外按 Mistral 处理的自定义渠道名。仅当使用非 `*.mistral.ai` 自建反代域名且渠道名不含 `mistral` / `la-plateforme` 时需要填写。 |
 

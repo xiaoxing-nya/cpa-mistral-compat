@@ -820,8 +820,8 @@ func TestRequestInterceptAfter_VibeUserAgentEmulationAndBilingualConfigFields(t 
 	if err := json.Unmarshal(regEnv.Result, &reg); err != nil {
 		t.Fatal(err)
 	}
-	if reg.Metadata.Version != "0.3.5" {
-		t.Fatalf("version = %q, want 0.3.5", reg.Metadata.Version)
+	if reg.Metadata.Version != "0.3.6" {
+		t.Fatalf("version = %q, want 0.3.6", reg.Metadata.Version)
 	}
 	seenFields := map[string]configField{}
 	for _, f := range reg.Metadata.ConfigFields {
@@ -1704,6 +1704,60 @@ func TestAudit3_SingleEntryConsumeParallelRefreshAndGuards(t *testing.T) {
 		t.Fatalf("consumed single-entry A leaked into subsequent session B: got %#v, want %s", outB["metadata"], sidB)
 	}
 
+	// 1b. Interleaved window: A's first normalize consumes remaining (1->0), B (identical prompt) arrives
+	//     and evicts A, then A's paired second normalize arrives carrying A's body session hint:
+	//     A MUST NOT hijack B's session_id or consume B's queued slot, and B's subsequent normalize still gets sidB.
+	sameClaudeWithBodyA := []byte(`{"system":"sys","metadata":{"user_id":"{\"session_id\":\"` + sidA + `\"}"},"messages":[{"role":"user","content":"interleaved prompt"}]}`)
+	sameOpenAIWithBodyA := []byte(`{"metadata":{"user_id":"{\"session_id\":\"` + sidA + `\"}"},"messages":[{"role":"system","content":"sys"},{"role":"user","content":"interleaved prompt"}]}`)
+	sameClaudeWithBodyB := []byte(`{"system":"sys","metadata":{"user_id":"{\"session_id\":\"` + sidB + `\"}"},"messages":[{"role":"user","content":"interleaved prompt"}]}`)
+	sameOpenAIWithBodyB := []byte(`{"metadata":{"user_id":"{\"session_id\":\"` + sidB + `\"}"},"messages":[{"role":"system","content":"sys"},{"role":"user","content":"interleaved prompt"}]}`)
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "RequestedModel": "mistral-large-4",
+		"Body": sameClaudeWithBodyA, "Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	_ = callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "Body": sameOpenAIWithBodyA,
+	})
+	// B arrives before A's paired second normalize and replaces A in the single-entry queue.
+	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "RequestedModel": "mistral-large-4",
+		"Body": sameClaudeWithBodyB, "Metadata": map[string]any{"selected_auth_id": "m"},
+	})
+	// A's paired second normalize arrives: must retain sidA (never sidB) and leave B's slot unconsumed.
+	envA2Late := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "Body": sameOpenAIWithBodyA,
+	})
+	var prA2Late payloadResp
+	_ = json.Unmarshal(envA2Late.Result, &prA2Late)
+	var outA2Late map[string]any
+	_ = json.Unmarshal(prA2Late.Body, &outA2Late)
+	if outA2Late["metadata"].(map[string]any)["session_id"] != sidA {
+		t.Fatalf("interleaved paired normalize A hijacked B's session_id: got %#v, want %s", outA2Late["metadata"], sidA)
+	}
+	// B's own normalize must still succeed and get sidB.
+	envBLate := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "Body": sameOpenAIWithBodyB,
+	})
+	var prBLate payloadResp
+	_ = json.Unmarshal(envBLate.Result, &prBLate)
+	var outBLate map[string]any
+	_ = json.Unmarshal(prBLate.Body, &outBLate)
+	if outBLate["metadata"].(map[string]any)["session_id"] != sidB {
+		t.Fatalf("B's normalize after interleaved A lost sidB: got %#v, want %s", outBLate["metadata"], sidB)
+	}
+	// Now B's single entry is at remaining==0 (RLock fast path): a late normalize for A carrying sidA
+	// MUST STILL keep sidA instead of inheriting B's consumed entry.
+	envA3FastPath := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "claude", "ToFormat": "openai", "Model": "mistral-large-4", "Body": sameOpenAIWithBodyA,
+	})
+	var prA3Fast payloadResp
+	_ = json.Unmarshal(envA3FastPath.Result, &prA3Fast)
+	var outA3Fast map[string]any
+	_ = json.Unmarshal(prA3Fast.Body, &outA3Fast)
+	if outA3Fast["metadata"].(map[string]any)["session_id"] != sidA {
+		t.Fatalf("RLock fast path returned B's consumed session_id for A: got %#v, want %s", outA3Fast["metadata"], sidA)
+	}
+
 	// 2. Empty SourceFormat must NOT destructively rewrite non-OpenAI payloads (Claude/Gemini/Responses).
 	for name, nonOpenAI := range map[string][]byte{
 		"claude":    []byte(`{"model":"mistral-large-4","system":"keep","messages":[{"role":"user","content":"hi"}]}`),
@@ -1881,7 +1935,7 @@ func TestAudit4_GoroutinePanicRecoveryCacheEvictionAndRLockFastPath(t *testing.T
 	resetPluginStateForTest()
 	markCrossProtoMistralTarget("claude", "mistral-large-4", "mistral-large-4", "fp-fast", "sid-fast", "", 1)
 	// First call consumes remaining (1 -> 0) under write lock.
-	info1, ok1 := getCrossProtoMistralTarget("claude", "mistral-large-4", "fp-fast")
+	info1, ok1 := getCrossProtoMistralTarget("claude", "mistral-large-4", "fp-fast", "")
 	if !ok1 || info1.sessionID != "sid-fast" {
 		t.Fatalf("first getCrossProtoMistralTarget failed: ok=%v info=%+v", ok1, info1)
 	}
@@ -1892,7 +1946,7 @@ func TestAudit4_GoroutinePanicRecoveryCacheEvictionAndRLockFastPath(t *testing.T
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 50; i++ {
-				info, ok := getCrossProtoMistralTarget("claude", "mistral-large-4", "fp-fast")
+				info, ok := getCrossProtoMistralTarget("claude", "mistral-large-4", "fp-fast", "")
 				if !ok || info.sessionID != "sid-fast" {
 					t.Errorf("fast-path mismatch: ok=%v info=%+v", ok, info)
 					return
