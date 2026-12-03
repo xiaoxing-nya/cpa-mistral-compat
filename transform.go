@@ -1102,7 +1102,8 @@ func transformMistralChatRequestDetailed(body []byte, envelopeModel string, cfg 
 		}
 	}
 
-	// 7. Resolve session identity, normalize existing prompt_cache_key, apply Vibe metadata, and merge extra_body.
+	// 7. Resolve session identity, apply Vibe metadata, and merge optional extra_body.
+	//    prompt_cache_key is intentionally left untouched for CPA host management (support-prompt-cache-key).
 	sessionID := ""
 	parentSessionID := ""
 	needSession := cfg.EmulateVibeClient || (len(cfg.ExtraBody) > 0 && extraBodyNeedsSessionID(cfg.ExtraBody))
@@ -1129,41 +1130,6 @@ func transformMistralChatRequestDetailed(body []byte, envelopeModel string, cfg 
 		if cfg.EmulateVibeClient {
 			sessionID = NormalizeToVibeUUID(sessionID)
 			parentSessionID = NormalizeToVibeUUID(parentSessionID)
-		}
-	}
-
-	// Normalize or populate prompt_cache_key:
-	//  - Under Vibe emulation:
-	//      * Existing non-empty prompt_cache_key is aligned to the canonical 36-char Vibe session UUID
-	//        so prompt_cache_key, X-Affinity, and metadata.session_id stay strictly identical across
-	//        same-protocol and cross-protocol paths (even when a higher-priority session header exists).
-	//      * Missing/empty prompt_cache_key is populated automatically with sessionID unless explicitly
-	//        overridden via extra_body.prompt_cache_key.
-	//  - Without Vibe emulation:
-	//      * Never injects prompt_cache_key implicitly; keeps client keys verbatim up to 64 chars and
-	//        hashes overlong (>64) keys.
-	_, extraHasPCK := cfg.ExtraBody["prompt_cache_key"]
-	existingPCK := ""
-	if pckRaw, hasPCK := root["prompt_cache_key"]; hasPCK {
-		existingPCK = jsonStringValuePreserveCase(pckRaw)
-	}
-	if existingPCK != "" {
-		targetPCK := ""
-		if cfg.EmulateVibeClient && sessionID != "" {
-			targetPCK = sessionID
-		} else {
-			targetPCK = normalizePromptCacheKeyValue(existingPCK, cfg.EmulateVibeClient)
-		}
-		if targetPCK != "" && targetPCK != existingPCK {
-			if enc, err := marshalNoEscape(targetPCK); err == nil {
-				root["prompt_cache_key"] = enc
-				changed = true
-			}
-		}
-	} else if cfg.EmulateVibeClient && sessionID != "" && !extraHasPCK {
-		if enc, err := marshalNoEscape(sessionID); err == nil {
-			root["prompt_cache_key"] = enc
-			changed = true
 		}
 	}
 
@@ -1472,58 +1438,6 @@ func extractClaudeMetadataSessionID(userID string) string {
 		return strings.TrimSpace(m[1])
 	}
 	return ""
-}
-
-func normalizePromptCacheKeyValue(raw string, emulateVibe bool) string {
-	s := sanitizeClientSessionID(raw)
-	if s == "" {
-		return ""
-	}
-	if emulateVibe {
-		return NormalizeToVibeUUID(s)
-	}
-	return s
-}
-
-// normalizeSourcePromptCacheKey rewrites an existing top-level prompt_cache_key inside a cross-protocol
-// source payload (e.g. OpenAI Responses) in-place during request.intercept_after. This keeps CPA's
-// post-normalize support-prompt-cache-key pass (which reads req.Payload's prompt_cache_key) aligned
-// with the plugin's X-Affinity header and metadata.session_id.
-func normalizeSourcePromptCacheKey(body []byte, emulateVibe bool, resolvedSessionID string) ([]byte, bool) {
-	if len(body) == 0 || !bytes.Contains(body, []byte(`"prompt_cache_key"`)) {
-		return body, false
-	}
-	var root map[string]json.RawMessage
-	if json.Unmarshal(body, &root) != nil || root == nil {
-		return body, false
-	}
-	pckRaw, hasPCK := root["prompt_cache_key"]
-	if !hasPCK {
-		return body, false
-	}
-	existing := jsonStringValuePreserveCase(pckRaw)
-	if existing == "" {
-		return body, false
-	}
-	norm := ""
-	if emulateVibe && resolvedSessionID != "" {
-		norm = NormalizeToVibeUUID(resolvedSessionID)
-	} else {
-		norm = normalizePromptCacheKeyValue(existing, emulateVibe)
-	}
-	if norm == "" || norm == existing {
-		return body, false
-	}
-	enc, err := marshalNoEscape(norm)
-	if err != nil {
-		return body, false
-	}
-	root["prompt_cache_key"] = enc
-	out, err := marshalNoEscape(root)
-	if err != nil {
-		return body, false
-	}
-	return out, true
 }
 
 func extractClaudeMetadataSessionFromRoot(root map[string]json.RawMessage) string {

@@ -941,20 +941,26 @@ func TestTransformMistralChatRequest_DefaultExtraBodyMergeAndSessionFallback(t *
 	_ = json.Unmarshal(out2, &m2)
 	_ = json.Unmarshal(outOther, &mOther)
 
-	if m1["metadata"].(map[string]any)["call_source"] != "vibe_code" {
+	meta1, _ := m1["metadata"].(map[string]any)
+	meta2, _ := m2["metadata"].(map[string]any)
+	metaOther, _ := mOther["metadata"].(map[string]any)
+	if meta1["call_source"] != "vibe_code" {
 		t.Fatalf("turn1 missing metadata.call_source=vibe_code: %s", out1)
 	}
-	k1, _ := m1["prompt_cache_key"].(string)
-	k2, _ := m2["prompt_cache_key"].(string)
-	kOther, _ := mOther["prompt_cache_key"].(string)
+	if _, hasPCK := m1["prompt_cache_key"]; hasPCK {
+		t.Fatalf("plugin must not auto-inject prompt_cache_key (managed by CPA host), got: %s", out1)
+	}
+	k1, _ := meta1["session_id"].(string)
+	k2, _ := meta2["session_id"].(string)
+	kOther, _ := metaOther["session_id"].(string)
 	if k1 == "" || k1 == "${sessionId}" || len(k1) != 36 {
-		t.Fatalf("unexpected fallback prompt_cache_key: %q", k1)
+		t.Fatalf("unexpected fallback metadata.session_id: %q", k1)
 	}
 	if k1 != k2 {
-		t.Fatalf("multi-turn fallback prompt_cache_key drifted: %q vs %q", k1, k2)
+		t.Fatalf("multi-turn fallback metadata.session_id drifted: %q vs %q", k1, k2)
 	}
 	if k1 == kOther {
-		t.Fatalf("different conversations collided on prompt_cache_key: %q", k1)
+		t.Fatalf("different conversations collided on metadata.session_id: %q", k1)
 	}
 
 	// 2a. With EmulateVibeClient=false and default (nil) ExtraBody: NEVER injects call_source or prompt_cache_key,
@@ -1101,8 +1107,8 @@ func TestTransformMistralChatRequest_OfficialVibeEmulation(t *testing.T) {
 	if len(wantSessionUUID) != 36 || len(wantParentUUID) != 36 || wantSessionUUID == wantParentUUID {
 		t.Fatalf("unexpected Vibe UUID normalization: sess=%q parent=%q", wantSessionUUID, wantParentUUID)
 	}
-	if m1["prompt_cache_key"] != wantSessionUUID {
-		t.Fatalf("prompt_cache_key = %v, want Vibe UUID %q", m1["prompt_cache_key"], wantSessionUUID)
+	if _, hasPCK := m1["prompt_cache_key"]; hasPCK {
+		t.Fatalf("expected prompt_cache_key left unset for CPA host management, got %v", m1["prompt_cache_key"])
 	}
 	meta1, _ := m1["metadata"].(map[string]any)
 	if _, leaked := meta1["user_id"]; leaked {
@@ -1873,7 +1879,7 @@ func BenchmarkExtractRequestHeadersFast(b *testing.B) {
 	}
 }
 
-func TestAudit5_SessionPriorityAlignmentAndOverlongPromptCacheKey(t *testing.T) {
+func TestAudit5_SessionPriorityAlignmentAndHostManagedPromptCacheKey(t *testing.T) {
 	// 1. Body priority matches CPA host: metadata.session_id / session_id / sessionId outrank prompt_cache_key.
 	bodyMetaVsPCK := []byte(`{"prompt_cache_key":"pck-lower","metadata":{"session_id":"meta-higher"}}`)
 	if got := extractSessionIDFromRequest(nil, nil, bodyMetaVsPCK); got != "meta-higher" {
@@ -1904,7 +1910,8 @@ func TestAudit5_SessionPriorityAlignmentAndOverlongPromptCacheKey(t *testing.T) 
 		t.Fatalf("X-Session-Affinity should outrank X-Client-Request-Id, got %q", got)
 	}
 
-	// 2. Overlong (>64 char) client-supplied prompt_cache_key is consistently hashed in both Vibe & non-Vibe modes.
+	// 2. Client/host-supplied prompt_cache_key is preserved verbatim in both Vibe and non-Vibe modes,
+	//    while Vibe emulation still derives a clean 36-char UUID for metadata.session_id.
 	overlong := strings.Repeat("k", 96)
 	rawOverlong := []byte(`{"model":"mistral-large-4","prompt_cache_key":"` + overlong + `","messages":[{"role":"user","content":"hi"}]}`)
 
@@ -1912,28 +1919,23 @@ func TestAudit5_SessionPriorityAlignmentAndOverlongPromptCacheKey(t *testing.T) 
 	cfgNoVibe.EmulateVibeClient = false
 	cfgNoVibe.ExtraBody = map[string]any{}
 	outNoVibe, chgNoVibe := TransformMistralChatRequest(rawOverlong, "mistral-large-4", cfgNoVibe)
-	if !chgNoVibe {
-		t.Fatal("expected overlong prompt_cache_key hashed even with emulate_vibe_client=false")
-	}
-	var parsedNoVibe map[string]any
-	_ = json.Unmarshal(outNoVibe, &parsedNoVibe)
-	wantHashed := sanitizeClientSessionID(overlong)
-	if parsedNoVibe["prompt_cache_key"] != wantHashed || len(wantHashed) != 36 {
-		t.Fatalf("non-Vibe overlong prompt_cache_key = %v, want 36-char hash %q", parsedNoVibe["prompt_cache_key"], wantHashed)
+	if chgNoVibe {
+		t.Fatalf("expected non-Vibe mode to leave prompt_cache_key untouched, got: %s", outNoVibe)
 	}
 
-	// Under Vibe emulation, overlong prompt_cache_key matches NormalizeToVibeUUID(sanitizeClientSessionID(overlong))
-	// and equals metadata.session_id.
 	outVibe, chgVibe := TransformMistralChatRequest(rawOverlong, "mistral-large-4", DefaultConfig())
 	if !chgVibe {
-		t.Fatal("expected Vibe transform change")
+		t.Fatal("expected Vibe transform to populate metadata")
 	}
 	var parsedVibe map[string]any
 	_ = json.Unmarshal(outVibe, &parsedVibe)
 	metaVibe, _ := parsedVibe["metadata"].(map[string]any)
-	wantVibeOverlong := NormalizeToVibeUUID(wantHashed)
-	if parsedVibe["prompt_cache_key"] != wantVibeOverlong || metaVibe["session_id"] != wantVibeOverlong {
-		t.Fatalf("Vibe overlong key mismatch: pck=%v meta.sid=%v want=%q", parsedVibe["prompt_cache_key"], metaVibe["session_id"], wantVibeOverlong)
+	wantVibeOverlong := NormalizeToVibeUUID(sanitizeClientSessionID(overlong))
+	if parsedVibe["prompt_cache_key"] != overlong {
+		t.Fatalf("expected prompt_cache_key preserved verbatim for host management, got %v", parsedVibe["prompt_cache_key"])
+	}
+	if metaVibe["session_id"] != wantVibeOverlong {
+		t.Fatalf("Vibe metadata.session_id = %v, want %q", metaVibe["session_id"], wantVibeOverlong)
 	}
 
 	// 3. Verify extractRequestHeadersFast stays 0 allocs/op after adding CPA host headers.

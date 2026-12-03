@@ -24,7 +24,7 @@ const (
 	abiVersion             uint32 = 1
 	schemaVersion          uint32 = 7
 	pluginName                    = "cpa-mistral-compat"
-	pluginVersion                 = "0.3.3"
+	pluginVersion                 = "0.3.4"
 	defaultMaxRequestBytes        = 64 << 20  // 64 MiB default inbound request cap
 	hardMaxRequestBytes           = 256 << 20 // 256 MiB hard ceiling (safe for C.int & OOM guard)
 	maxHostResponseBytes          = 64 << 20  // 64 MiB cap on host callback responses (safe for C.int)
@@ -463,7 +463,7 @@ func buildRegistration() ([]byte, error) {
 					Name:        "emulate_vibe_client",
 					Type:        "boolean",
 					Default:     defCfg.EmulateVibeClient,
-					Description: "开启官方 Vibe 客户端模拟（开箱即用）：自动伪装官方 User-Agent、补全 Vibe metadata、自动对齐 36 位 UUID 会话缓存键（prompt_cache_key 与 X-Affinity 头），并在有工具时默认开启 parallel_tool_calls。关闭后仅做 Mistral 协议格式兼容。 | Emulate official Mistral Vibe CLI (out-of-the-box): spoof official User-Agent, populate Vibe metadata, align 36-char UUID prompt_cache_key & X-Affinity header, and default parallel_tool_calls: true when tools exist. Turn off for wire-format compatibility only.",
+					Description: "开启官方 Vibe 客户端模拟（开箱即用）：自动伪装官方 User-Agent、补全完整 Vibe metadata、写入 36 位 UUID X-Affinity 会话头，并在有工具时默认开启 parallel_tool_calls（prompt_cache_key 交由 CPA 宿主渠道管理）。关闭后仅做 Mistral 协议格式兼容。 | Emulate official Mistral Vibe CLI (out-of-the-box): spoof official User-Agent, populate full Vibe metadata, set 36-char UUID X-Affinity header, and default parallel_tool_calls: true when tools exist (prompt_cache_key remains managed by the CPA host). Turn off for wire-format compatibility only.",
 				},
 				{
 					Name:        "vibe_version",
@@ -1131,8 +1131,7 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 
 		// Cross-protocol request (claude / openai-response / gemini -> openai):
 		// extract session/fingerprint aligned with CPA host priority, strip unsupported source thinking,
-		// normalize source prompt_cache_key (so CPA's support-prompt-cache-key stays consistent with
-		// X-Affinity and metadata.session_id), emulate Vibe headers, and record exact target for request.normalize.
+		// emulate Vibe headers, and record exact target for request.normalize (leaving prompt_cache_key to CPA host).
 		sessionID := ""
 		if parsedHdrs.sessionFromClaudeID && parsedHdrs.sessionID != "" {
 			sessionID = parsedHdrs.sessionID
@@ -1164,20 +1163,14 @@ func handleMethod(method string, reqBytes []byte) ([]byte, error) {
 		fp, rootFP := extractCrossProtoFingerprintsFromSourceBody(srcFmt, reqBody)
 		if cfg.EmulateVibeClient && respHeaders["X-Affinity"] == nil && parsedHdrs.xAffinity == "" && rootFP != "" {
 			// Synthesize a stable root-session UUID from the conversation-root fingerprint so X-Affinity
-			// stays sticky across turns and matches request.normalize's session_id / prompt_cache_key.
+			// stays sticky across turns and matches request.normalize's metadata.session_id.
 			rootUUID := formatDeterministicUUID("cpa-mistral-compat:cross-root:v1", srcFmt+"|"+strings.ToLower(strings.TrimSpace(stripThinkingSuffix(req.Model)))+"|"+rootFP)
 			sessionID = rootUUID
 			setRespHeader("X-Affinity", rootUUID)
 		}
 		var outBody []byte
-		workingBody := reqBody
-		if len(workingBody) > 0 {
-			if out, changed := StripUnsupportedSourceThinking(workingBody, srcFmt, req.Model, req.RequestedModel); changed {
-				workingBody = out
-				outBody = out
-			}
-			if out, changed := normalizeSourcePromptCacheKey(workingBody, cfg.EmulateVibeClient, sessionID); changed {
-				workingBody = out
+		if len(reqBody) > 0 {
+			if out, changed := StripUnsupportedSourceThinking(reqBody, srcFmt, req.Model, req.RequestedModel); changed {
 				outBody = out
 			}
 		}

@@ -606,7 +606,7 @@ func TestRequestInterceptAfter_DefaultExtraBodyAndSessionIDPropagation(t *testin
 	knownCredIDs["openai-compatibility:cline-pass:bbb"] = true
 	credMu.Unlock()
 
-	// 1. Same-protocol OpenAI request with CPA canonical_session_id -> injects metadata.call_source & prompt_cache_key.
+	// 1. Same-protocol OpenAI request with CPA canonical_session_id -> injects Vibe metadata (leaves prompt_cache_key to CPA host).
 	openAIEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
 		"SourceFormat":   "openai",
 		"ToFormat":       "openai",
@@ -630,8 +630,11 @@ func TestRequestInterceptAfter_DefaultExtraBodyAndSessionIDPropagation(t *testin
 	if metaObj["call_source"] != "vibe_code" {
 		t.Fatalf("metadata.call_source = %v, want vibe_code; body=%s", metaObj["call_source"], openAIResp.Body)
 	}
-	if got["prompt_cache_key"] != "11111111-2222-3333-4444-555555555555" {
-		t.Fatalf("prompt_cache_key = %v, want stripped canonical uuid; body=%s", got["prompt_cache_key"], openAIResp.Body)
+	if metaObj["session_id"] != "11111111-2222-3333-4444-555555555555" {
+		t.Fatalf("metadata.session_id = %v, want stripped canonical uuid; body=%s", metaObj["session_id"], openAIResp.Body)
+	}
+	if _, hasPCK := got["prompt_cache_key"]; hasPCK {
+		t.Fatalf("expected prompt_cache_key left to CPA host, got %v; body=%s", got["prompt_cache_key"], openAIResp.Body)
 	}
 
 	// 2. Client explicit header X-Claude-Code-Session-Id takes precedence over metadata in cross-protocol claude -> openai.
@@ -667,11 +670,15 @@ func TestRequestInterceptAfter_DefaultExtraBodyAndSessionIDPropagation(t *testin
 	if crossMeta["call_source"] != "vibe_code" {
 		t.Fatalf("cross-proto metadata.call_source = %v, want vibe_code; body=%s", crossMeta["call_source"], normResp.Body)
 	}
-	if gotCross["prompt_cache_key"] != "86664afe-a413-4dfb-a787-5aee896d69a0" {
-		t.Fatalf("cross-proto prompt_cache_key = %v, want claude header session id; body=%s", gotCross["prompt_cache_key"], normResp.Body)
+	if crossMeta["session_id"] != "86664afe-a413-4dfb-a787-5aee896d69a0" {
+		t.Fatalf("cross-proto metadata.session_id = %v, want claude header session id; body=%s", crossMeta["session_id"], normResp.Body)
+	}
+	if _, hasPCK := gotCross["prompt_cache_key"]; hasPCK {
+		t.Fatalf("expected cross-proto prompt_cache_key left to CPA host, got %v", gotCross["prompt_cache_key"])
 	}
 
-	// 3. Cross-protocol openai-response preserves client prompt_cache_key even if translator dropped it.
+	// 3. Cross-protocol openai-response uses prompt_cache_key as read-only session signal for Vibe metadata.session_id
+	//    without injecting or modifying prompt_cache_key itself.
 	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
 		"SourceFormat":   "openai-response",
 		"ToFormat":       "openai",
@@ -692,9 +699,13 @@ func TestRequestInterceptAfter_DefaultExtraBodyAndSessionIDPropagation(t *testin
 	_ = json.Unmarshal(normRespEnv.Result, &normResp2)
 	var gotResp2 map[string]any
 	_ = json.Unmarshal(normResp2.Body, &gotResp2)
+	metaResp2, _ := gotResp2["metadata"].(map[string]any)
 	wantResp2 := NormalizeToVibeUUID("resp-explicit-key-77")
-	if gotResp2["prompt_cache_key"] != wantResp2 {
-		t.Fatalf("expected responses prompt_cache_key normalized to Vibe UUID %q across translation, got %v; body=%s", wantResp2, gotResp2["prompt_cache_key"], normResp2.Body)
+	if metaResp2["session_id"] != wantResp2 {
+		t.Fatalf("expected responses metadata.session_id normalized to Vibe UUID %q across translation, got %v; body=%s", wantResp2, metaResp2["session_id"], normResp2.Body)
+	}
+	if _, hasPCK := gotResp2["prompt_cache_key"]; hasPCK {
+		t.Fatalf("expected responses prompt_cache_key left to CPA host, got %v", gotResp2["prompt_cache_key"])
 	}
 
 	// 4. Non-Mistral credential must NOT receive extra_body injection.
@@ -809,8 +820,8 @@ func TestRequestInterceptAfter_VibeUserAgentEmulationAndBilingualConfigFields(t 
 	if err := json.Unmarshal(regEnv.Result, &reg); err != nil {
 		t.Fatal(err)
 	}
-	if reg.Metadata.Version != "0.3.3" {
-		t.Fatalf("version = %q, want 0.3.3", reg.Metadata.Version)
+	if reg.Metadata.Version != "0.3.4" {
+		t.Fatalf("version = %q, want 0.3.4", reg.Metadata.Version)
 	}
 	seenFields := map[string]configField{}
 	for _, f := range reg.Metadata.ConfigFields {
@@ -1001,9 +1012,6 @@ func TestRequestInterceptAfter_CleanXAffinityUUIDAndConcurrentCrossProtoIsolatio
 	_ = json.Unmarshal(normAEnv.Result, &normAResp)
 	var bodyA map[string]any
 	_ = json.Unmarshal(normAResp.Body, &bodyA)
-	if bodyA["prompt_cache_key"] != "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
-		t.Fatalf("Session A got mixed with Session B! prompt_cache_key=%v", bodyA["prompt_cache_key"])
-	}
 	if bodyA["metadata"].(map[string]any)["session_id"] != "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
 		t.Fatalf("Session A metadata.session_id mixed: %#v", bodyA["metadata"])
 	}
@@ -1019,8 +1027,8 @@ func TestRequestInterceptAfter_CleanXAffinityUUIDAndConcurrentCrossProtoIsolatio
 	_ = json.Unmarshal(normBEnv.Result, &normBResp)
 	var bodyB map[string]any
 	_ = json.Unmarshal(normBResp.Body, &bodyB)
-	if bodyB["prompt_cache_key"] != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" {
-		t.Fatalf("Session B got wrong key: %v", bodyB["prompt_cache_key"])
+	if bodyB["metadata"].(map[string]any)["session_id"] != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" {
+		t.Fatalf("Session B got wrong metadata.session_id: %#v", bodyB["metadata"])
 	}
 
 	// 3. Non-Mistral credential with large base64 Body skips without touching Body.
@@ -1110,8 +1118,8 @@ func TestAudit_CrossProtoSystemFingerprintAndNonMistralIsolation(t *testing.T) {
 		_ = json.Unmarshal(env.Result, &pr)
 		var out map[string]any
 		_ = json.Unmarshal(pr.Body, &out)
-		if out["prompt_cache_key"] != tc.uuid {
-			t.Fatalf("sys=%q got prompt_cache_key=%v, want %s", tc.sys, out["prompt_cache_key"], tc.uuid)
+		if out["metadata"].(map[string]any)["session_id"] != tc.uuid {
+			t.Fatalf("sys=%q got metadata.session_id=%v, want %s", tc.sys, out["metadata"].(map[string]any)["session_id"], tc.uuid)
 		}
 	}
 
@@ -1135,8 +1143,8 @@ func TestAudit_CrossProtoSystemFingerprintAndNonMistralIsolation(t *testing.T) {
 	_ = json.Unmarshal(normResp.Result, &prResp)
 	var outResp map[string]any
 	_ = json.Unmarshal(prResp.Body, &outResp)
-	if outResp["prompt_cache_key"] != "33333333-3333-4333-8333-333333333333" {
-		t.Fatalf("responses fingerprint mismatch: %v", outResp["prompt_cache_key"])
+	if outResp["metadata"].(map[string]any)["session_id"] != "33333333-3333-4333-8333-333333333333" {
+		t.Fatalf("responses fingerprint mismatch: %#v", outResp["metadata"])
 	}
 
 	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
@@ -1158,8 +1166,8 @@ func TestAudit_CrossProtoSystemFingerprintAndNonMistralIsolation(t *testing.T) {
 	_ = json.Unmarshal(normGem.Result, &prGem)
 	var outGem map[string]any
 	_ = json.Unmarshal(prGem.Body, &outGem)
-	if outGem["prompt_cache_key"] != "44444444-4444-4444-8444-444444444444" {
-		t.Fatalf("gemini fingerprint mismatch: %v", outGem["prompt_cache_key"])
+	if outGem["metadata"].(map[string]any)["session_id"] != "44444444-4444-4444-8444-444444444444" {
+		t.Fatalf("gemini fingerprint mismatch: %#v", outGem["metadata"])
 	}
 }
 
@@ -1347,8 +1355,8 @@ func TestAudit2_CrossProtoIsolationAliasAndGeminiFingerprint(t *testing.T) {
 	_ = json.Unmarshal(normMultiAEnv.Result, &normMultiA)
 	var outMultiA map[string]any
 	_ = json.Unmarshal(normMultiA.Body, &outMultiA)
-	if outMultiA["prompt_cache_key"] != aSID {
-		t.Fatalf("multi-turn session A mixed with B: got %v, want %s", outMultiA["prompt_cache_key"], aSID)
+	if outMultiA["metadata"].(map[string]any)["session_id"] != aSID {
+		t.Fatalf("multi-turn session A mixed with B: got %#v, want %s", outMultiA["metadata"], aSID)
 	}
 
 	// 3. Identical single-turn conversation with distinct explicit sessions uses per-key FIFO queue.
@@ -1372,8 +1380,8 @@ func TestAudit2_CrossProtoIsolationAliasAndGeminiFingerprint(t *testing.T) {
 		_ = json.Unmarshal(env.Result, &pr)
 		var out map[string]any
 		_ = json.Unmarshal(pr.Body, &out)
-		if out["prompt_cache_key"] != wantSID {
-			t.Fatalf("identical prompt FIFO mismatch: got %v, want %s", out["prompt_cache_key"], wantSID)
+		if out["metadata"].(map[string]any)["session_id"] != wantSID {
+			t.Fatalf("identical prompt FIFO mismatch: got %#v, want %s", out["metadata"], wantSID)
 		}
 	}
 
@@ -1437,8 +1445,8 @@ func TestAudit2_CrossProtoIsolationAliasAndGeminiFingerprint(t *testing.T) {
 	_ = json.Unmarshal(gemNormEnv.Result, &gemNorm)
 	var gemOut map[string]any
 	_ = json.Unmarshal(gemNorm.Body, &gemOut)
-	if gemOut["prompt_cache_key"] != aSID {
-		t.Fatalf("Gemini multi-part fingerprint mismatch: got %v, want %s", gemOut["prompt_cache_key"], aSID)
+	if gemOut["metadata"].(map[string]any)["session_id"] != aSID {
+		t.Fatalf("Gemini multi-part fingerprint mismatch: got %#v, want %s", gemOut["metadata"], aSID)
 	}
 
 	// 7. Capacity pressure (> 512 distinct entries) keeps in-flight A intact instead of wiping table.
@@ -1463,8 +1471,8 @@ func TestAudit2_CrossProtoIsolationAliasAndGeminiFingerprint(t *testing.T) {
 	_ = json.Unmarshal(inFlightEnv.Result, &inFlightResp)
 	var inFlightOut map[string]any
 	_ = json.Unmarshal(inFlightResp.Body, &inFlightOut)
-	if inFlightOut["prompt_cache_key"] != aSID {
-		t.Fatalf("capacity rollover dropped in-flight A: got %v, want %s", inFlightOut["prompt_cache_key"], aSID)
+	if inFlightOut["metadata"].(map[string]any)["session_id"] != aSID {
+		t.Fatalf("capacity rollover dropped in-flight A: got %#v, want %s", inFlightOut["metadata"], aSID)
 	}
 }
 
@@ -1665,8 +1673,8 @@ func TestAudit3_SingleEntryConsumeParallelRefreshAndGuards(t *testing.T) {
 	_ = json.Unmarshal(envA1.Result, &prA1)
 	var outA1 map[string]any
 	_ = json.Unmarshal(prA1.Body, &outA1)
-	if outA1["prompt_cache_key"] != sidA {
-		t.Fatalf("expected sidA on first normalize, got %v", outA1["prompt_cache_key"])
+	if outA1["metadata"].(map[string]any)["session_id"] != sidA {
+		t.Fatalf("expected sidA on first normalize, got %#v", outA1["metadata"])
 	}
 	// Paired second normalize for same single request (e.g. another plugin mutated body) still succeeds with sidA.
 	envA2 := callPluginMethodForTest(t, "request.normalize", map[string]any{
@@ -1676,8 +1684,8 @@ func TestAudit3_SingleEntryConsumeParallelRefreshAndGuards(t *testing.T) {
 	_ = json.Unmarshal(envA2.Result, &prA2)
 	var outA2 map[string]any
 	_ = json.Unmarshal(prA2.Body, &outA2)
-	if outA2["prompt_cache_key"] != sidA {
-		t.Fatalf("expected paired second normalize to retain sidA, got %v", outA2["prompt_cache_key"])
+	if outA2["metadata"].(map[string]any)["session_id"] != sidA {
+		t.Fatalf("expected paired second normalize to retain sidA, got %#v", outA2["metadata"])
 	}
 	// Now B arrives immediately with the exact same prompt: consumed A must be evicted so B gets sidB.
 	_ = callPluginMethodForTest(t, "request.intercept_after", map[string]any{
@@ -1692,8 +1700,8 @@ func TestAudit3_SingleEntryConsumeParallelRefreshAndGuards(t *testing.T) {
 	_ = json.Unmarshal(envB.Result, &prB)
 	var outB map[string]any
 	_ = json.Unmarshal(prB.Body, &outB)
-	if outB["prompt_cache_key"] != sidB {
-		t.Fatalf("consumed single-entry A leaked into subsequent session B: got %v, want %s", outB["prompt_cache_key"], sidB)
+	if outB["metadata"].(map[string]any)["session_id"] != sidB {
+		t.Fatalf("consumed single-entry A leaked into subsequent session B: got %#v, want %s", outB["metadata"], sidB)
 	}
 
 	// 2. Empty SourceFormat must NOT destructively rewrite non-OpenAI payloads (Claude/Gemini/Responses).
@@ -1895,7 +1903,7 @@ func TestAudit4_GoroutinePanicRecoveryCacheEvictionAndRLockFastPath(t *testing.T
 	wg.Wait()
 }
 
-func TestAudit5_PromptCacheKeySyncResponsesAndHostSessionPriority(t *testing.T) {
+func TestAudit5_HostManagedPromptCacheKeyAndSessionPriority(t *testing.T) {
 	resetPluginStateForTest()
 	t.Cleanup(resetPluginStateForTest)
 	credMu.Lock()
@@ -1903,10 +1911,9 @@ func TestAudit5_PromptCacheKeySyncResponsesAndHostSessionPriority(t *testing.T) 
 	knownCredIDs["m"] = true
 	credMu.Unlock()
 
-	// 1. Responses cross-protocol request with non-UUID prompt_cache_key:
-	//    request.intercept_after MUST rewrite source req.Payload's prompt_cache_key to the normalized
-	//    Vibe UUID so CPA's post-normalize support-prompt-cache-key reads the exact same UUID as
-	//    X-Affinity and metadata.session_id.
+	// 1. Responses cross-protocol request with client prompt_cache_key:
+	//    request.intercept_after MUST leave source Body untouched for CPA host support-prompt-cache-key,
+	//    while still aligning X-Affinity and request.normalize's Vibe metadata.session_id.
 	respSrc := []byte(`{"model":"zai-glm-5-3","prompt_cache_key":"resp-explicit-key-77","input":"hi sync"}`)
 	wantUUID := NormalizeToVibeUUID("resp-explicit-key-77")
 	iaEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
@@ -1919,36 +1926,30 @@ func TestAudit5_PromptCacheKeySyncResponsesAndHostSessionPriority(t *testing.T) 
 	})
 	var iaResp requestInterceptResp
 	_ = json.Unmarshal(iaEnv.Result, &iaResp)
-	if len(iaResp.Body) == 0 {
-		t.Fatal("expected intercept_after to rewrite Responses source prompt_cache_key to Vibe UUID")
-	}
-	var rewrittenSrc map[string]any
-	_ = json.Unmarshal(iaResp.Body, &rewrittenSrc)
-	if rewrittenSrc["prompt_cache_key"] != wantUUID {
-		t.Fatalf("source prompt_cache_key = %v, want %q", rewrittenSrc["prompt_cache_key"], wantUUID)
+	if len(iaResp.Body) != 0 {
+		t.Fatalf("expected intercept_after to leave Responses source prompt_cache_key untouched, got body: %s", iaResp.Body)
 	}
 	if len(iaResp.Headers["X-Affinity"]) == 0 || iaResp.Headers["X-Affinity"][0] != wantUUID {
 		t.Fatalf("X-Affinity = %v, want %q", iaResp.Headers["X-Affinity"], wantUUID)
 	}
-	// Because intercept_after mutated Body, CPA's TranslateRequestPair calls request.normalize twice
-	// (original + working); verify BOTH normalize calls produce the exact same UUID.
 	translated := []byte(`{"model":"zai-glm-5-3","messages":[{"role":"user","content":"hi sync"}]}`)
-	for pass := 1; pass <= 2; pass++ {
-		normEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
-			"FromFormat": "openai-response", "ToFormat": "openai", "Model": "zai-glm-5-3", "Body": translated,
-		})
-		var pr payloadResp
-		_ = json.Unmarshal(normEnv.Result, &pr)
-		var out map[string]any
-		_ = json.Unmarshal(pr.Body, &out)
-		meta, _ := out["metadata"].(map[string]any)
-		if out["prompt_cache_key"] != wantUUID || meta["session_id"] != wantUUID {
-			t.Fatalf("pass %d mismatch: prompt_cache_key=%v metadata.session_id=%v want=%q", pass, out["prompt_cache_key"], meta["session_id"], wantUUID)
-		}
+	normEnv := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "openai-response", "ToFormat": "openai", "Model": "zai-glm-5-3", "Body": translated,
+	})
+	var pr payloadResp
+	_ = json.Unmarshal(normEnv.Result, &pr)
+	var out map[string]any
+	_ = json.Unmarshal(pr.Body, &out)
+	meta, _ := out["metadata"].(map[string]any)
+	if meta["session_id"] != wantUUID || meta["call_source"] != "vibe_code" {
+		t.Fatalf("cross-proto Vibe metadata mismatch: %#v (want session_id=%q)", meta, wantUUID)
+	}
+	if _, hasPCK := out["prompt_cache_key"]; hasPCK {
+		t.Fatalf("expected plugin not to inject prompt_cache_key in request.normalize, got %v", out["prompt_cache_key"])
 	}
 
-	// 2. Same-protocol OpenAI with non-UUID prompt_cache_key under Vibe emulation:
-	//    prompt_cache_key, X-Affinity, and metadata.session_id MUST all equal NormalizeToVibeUUID("client-key-99").
+	// 2. Same-protocol OpenAI with client prompt_cache_key under Vibe emulation:
+	//    prompt_cache_key is preserved verbatim for CPA host, while X-Affinity & metadata.session_id use Vibe UUID.
 	sameBody := []byte(`{"model":"mistral-large-4","prompt_cache_key":"client-key-99","messages":[{"role":"user","content":"hi"}]}`)
 	wantSameUUID := NormalizeToVibeUUID("client-key-99")
 	sameEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
@@ -1964,9 +1965,9 @@ func TestAudit5_PromptCacheKeySyncResponsesAndHostSessionPriority(t *testing.T) 
 	var sameOut map[string]any
 	_ = json.Unmarshal(sameResp.Body, &sameOut)
 	sameMeta, _ := sameOut["metadata"].(map[string]any)
-	if sameOut["prompt_cache_key"] != wantSameUUID || sameMeta["session_id"] != wantSameUUID ||
+	if sameOut["prompt_cache_key"] != "client-key-99" || sameMeta["session_id"] != wantSameUUID ||
 		len(sameResp.Headers["X-Affinity"]) == 0 || sameResp.Headers["X-Affinity"][0] != wantSameUUID {
-		t.Fatalf("same-protocol Vibe UUID mismatch: pck=%v meta.sid=%v x-aff=%v want=%q",
+		t.Fatalf("same-protocol Vibe / host prompt_cache_key mismatch: pck=%v meta.sid=%v x-aff=%v wantUUID=%q",
 			sameOut["prompt_cache_key"], sameMeta["session_id"], sameResp.Headers["X-Affinity"], wantSameUUID)
 	}
 
@@ -1987,8 +1988,12 @@ func TestAudit5_PromptCacheKeySyncResponsesAndHostSessionPriority(t *testing.T) 
 		_ = json.Unmarshal(env.Result, &ir)
 		var out map[string]any
 		_ = json.Unmarshal(ir.Body, &out)
-		if out["prompt_cache_key"] != want || len(ir.Headers["X-Affinity"]) == 0 || ir.Headers["X-Affinity"][0] != want {
-			t.Fatalf("header %s=%s not aligned: pck=%v x-aff=%v want=%q", hdrName, hdrVal, out["prompt_cache_key"], ir.Headers["X-Affinity"], want)
+		m, _ := out["metadata"].(map[string]any)
+		if m["session_id"] != want || len(ir.Headers["X-Affinity"]) == 0 || ir.Headers["X-Affinity"][0] != want {
+			t.Fatalf("header %s=%s not aligned: meta.sid=%v x-aff=%v want=%q", hdrName, hdrVal, m["session_id"], ir.Headers["X-Affinity"], want)
+		}
+		if _, hasPCK := out["prompt_cache_key"]; hasPCK {
+			t.Fatalf("expected no auto-injected prompt_cache_key for header %s, got %v", hdrName, out["prompt_cache_key"])
 		}
 	}
 
@@ -2006,13 +2011,13 @@ func TestAudit5_PromptCacheKeySyncResponsesAndHostSessionPriority(t *testing.T) 
 	_ = json.Unmarshal(envC.Result, &irC)
 	var outC map[string]any
 	_ = json.Unmarshal(irC.Body, &outC)
-	if outC["prompt_cache_key"] != wantClaude || len(irC.Headers["X-Affinity"]) == 0 || irC.Headers["X-Affinity"][0] != wantClaude {
-		t.Fatalf("Claude metadata.user_id did not outrank generic header: pck=%v x-aff=%v want=%q", outC["prompt_cache_key"], irC.Headers["X-Affinity"], wantClaude)
+	metaC, _ := outC["metadata"].(map[string]any)
+	if metaC["session_id"] != wantClaude || len(irC.Headers["X-Affinity"]) == 0 || irC.Headers["X-Affinity"][0] != wantClaude {
+		t.Fatalf("Claude metadata.user_id did not outrank generic header: meta.sid=%v x-aff=%v want=%q", metaC["session_id"], irC.Headers["X-Affinity"], wantClaude)
 	}
 
 	// 5. Responses with BOTH X-Session-Affinity AND lower-priority prompt_cache_key:
-	//    source prompt_cache_key is rewritten to X-Session-Affinity's Vibe UUID so support-prompt-cache-key
-	//    matches X-Affinity and metadata.session_id identically.
+	//    source Body stays untouched for CPA host, while X-Affinity and Vibe metadata.session_id use higher-priority header.
 	wantAff := NormalizeToVibeUUID("opencode-session-priority")
 	iaEnv5 := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
 		"SourceFormat": "openai-response", "ToFormat": "openai", "Model": "zai-glm-5-3", "RequestedModel": "zai-glm-5-3",
@@ -2022,10 +2027,22 @@ func TestAudit5_PromptCacheKeySyncResponsesAndHostSessionPriority(t *testing.T) 
 	})
 	var iaResp5 requestInterceptResp
 	_ = json.Unmarshal(iaEnv5.Result, &iaResp5)
-	var src5 map[string]any
-	_ = json.Unmarshal(iaResp5.Body, &src5)
-	if src5["prompt_cache_key"] != wantAff || len(iaResp5.Headers["X-Affinity"]) == 0 || iaResp5.Headers["X-Affinity"][0] != wantAff {
-		t.Fatalf("Responses source prompt_cache_key did not sync with higher-priority header: src=%v x-aff=%v want=%q", src5["prompt_cache_key"], iaResp5.Headers["X-Affinity"], wantAff)
+	if len(iaResp5.Body) != 0 {
+		t.Fatalf("expected Responses source Body untouched, got: %s", iaResp5.Body)
+	}
+	if len(iaResp5.Headers["X-Affinity"]) == 0 || iaResp5.Headers["X-Affinity"][0] != wantAff {
+		t.Fatalf("Responses X-Affinity = %v, want %q", iaResp5.Headers["X-Affinity"], wantAff)
+	}
+	norm5Env := callPluginMethodForTest(t, "request.normalize", map[string]any{
+		"FromFormat": "openai-response", "ToFormat": "openai", "Model": "zai-glm-5-3",
+		"Body": []byte(`{"model":"zai-glm-5-3","messages":[{"role":"user","content":"priority sync"}]}`),
+	})
+	var pr5 payloadResp
+	_ = json.Unmarshal(norm5Env.Result, &pr5)
+	var out5 map[string]any
+	_ = json.Unmarshal(pr5.Body, &out5)
+	if out5["metadata"].(map[string]any)["session_id"] != wantAff {
+		t.Fatalf("Responses metadata.session_id = %v, want %q", out5["metadata"].(map[string]any)["session_id"], wantAff)
 	}
 }
 
@@ -2045,17 +2062,18 @@ func TestOutOfBoxConfigSimplification(t *testing.T) {
 		t.Fatal("expected built-in fallback models/providers recognized with zero config")
 	}
 
-	// 2. Out-of-the-box Vibe emulation (without extra_body) auto-populates prompt_cache_key & full metadata.
+	// 2. Out-of-the-box Vibe emulation populates full Vibe request body (metadata & parallel_tool_calls)
+	//    while leaving prompt_cache_key to CPA host management.
 	raw := []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hello"}]}`)
 	outDefault, chgDefault := TransformMistralChatRequestWithContext(raw, "mistral-large-4", defCfg, RequestContext{SessionID: "sess-oob-1"})
 	if !chgDefault {
-		t.Fatal("expected default Vibe emulation to populate metadata and prompt_cache_key")
+		t.Fatal("expected default Vibe emulation to populate Vibe metadata")
 	}
 	var gotDefault map[string]any
 	_ = json.Unmarshal(outDefault, &gotDefault)
 	wantUUID := NormalizeToVibeUUID("sess-oob-1")
-	if gotDefault["prompt_cache_key"] != wantUUID {
-		t.Fatalf("default prompt_cache_key = %v, want %q", gotDefault["prompt_cache_key"], wantUUID)
+	if _, hasPCK := gotDefault["prompt_cache_key"]; hasPCK {
+		t.Fatalf("expected prompt_cache_key left to CPA host, got %v", gotDefault["prompt_cache_key"])
 	}
 	metaDefault, _ := gotDefault["metadata"].(map[string]any)
 	if metaDefault["call_source"] != "vibe_code" || metaDefault["session_id"] != wantUUID {
@@ -2085,7 +2103,7 @@ func TestOutOfBoxConfigSimplification(t *testing.T) {
 		t.Fatalf("expected emulate_vibe_client=false on clean OpenAI body to pass through untouched, got %+v", noEmuResp)
 	}
 
-	// 4. Advanced YAML extra_body overrides under emulate_vibe_client=true (custom key or "" to disable auto prompt_cache_key).
+	// 4. Advanced YAML extra_body remains supported for custom overrides under emulate_vibe_client=true.
 	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
 		"config_yaml": []byte("extra_body:\n  prompt_cache_key: \"custom-fixed-key\"\n  metadata:\n    call_source: custom_source\n"),
 	})
@@ -2097,16 +2115,6 @@ func TestOutOfBoxConfigSimplification(t *testing.T) {
 	}
 	if metaOvr, _ := gotOverride["metadata"].(map[string]any); metaOvr["call_source"] != "custom_source" {
 		t.Fatalf("expected extra_body.metadata.call_source override, got %#v", metaOvr)
-	}
-
-	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
-		"config_yaml": []byte("extra_body:\n  prompt_cache_key: \"\"\n"),
-	})
-	outNoPCK, _ := TransformMistralChatRequestWithContext(raw, "mistral-large-4", getConfig(), RequestContext{SessionID: "sess-oob-3"})
-	var gotNoPCK map[string]any
-	_ = json.Unmarshal(outNoPCK, &gotNoPCK)
-	if _, hasPCK := gotNoPCK["prompt_cache_key"]; hasPCK {
-		t.Fatalf("expected empty extra_body.prompt_cache_key to opt out of auto prompt_cache_key, got %s", outNoPCK)
 	}
 
 	// 5. providers/models deduplication & legacy hidden YAML fields remain backward-compatible.
