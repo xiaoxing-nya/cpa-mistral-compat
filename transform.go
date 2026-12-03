@@ -82,43 +82,35 @@ func ShouldOverrideUserAgent(currentUA string) bool {
 	return !strings.HasPrefix(strings.ToLower(trimmed), strings.ToLower(vibeUserAgentPrefix))
 }
 
-// DefaultExtraBody returns a fresh copy of the default extra request body merged into Mistral requests.
-func DefaultExtraBody() map[string]any {
-	return map[string]any{
-		"metadata": map[string]any{
-			"call_source": "vibe_code",
-		},
-		"prompt_cache_key": "${sessionId}",
+var (
+	builtinMistralModels = []string{
+		"mistral*",
+		"*mistral*",
+		"codestral*",
+		"devstral*",
+		"ministral*",
+		"magistral*",
+		"pixtral*",
+		"voxtral*",
+		"open-mistral*",
+		"open-mixtral*",
+		"labs-leanstral*",
 	}
-}
+	builtinMistralProviders = []string{
+		"mistral",
+		"mistral-vibe",
+		"la-plateforme",
+	}
+)
 
 // DefaultConfig returns out-of-the-box defaults for Mistral protocol wire-format compatibility and official Vibe emulation.
 func DefaultConfig() Config {
 	return Config{
-		Enabled:           true,
-		EmulateVibeClient: true,
-		VibeVersion:       defaultVibeVersion,
-		Models: []string{
-			"mistral*",
-			"*mistral*",
-			"codestral*",
-			"devstral*",
-			"ministral*",
-			"magistral*",
-			"pixtral*",
-			"voxtral*",
-			"open-mistral*",
-			"open-mixtral*",
-			"labs-leanstral*",
-		},
-		Providers: []string{
-			"mistral",
-			"mistral-vibe",
-			"la-plateforme",
-		},
+		Enabled:                true,
+		EmulateVibeClient:      true,
+		VibeVersion:            defaultVibeVersion,
 		NormalizeToolCallIDs:   true,
 		ConvertThinkingHistory: true,
-		ExtraBody:              DefaultExtraBody(),
 		MaxRequestBytes:        defaultMaxRequestBytes,
 	}
 }
@@ -193,13 +185,20 @@ func IsMistralTarget(model, requestedModel, provider string, body []byte, cfg Co
 			candidates = append(candidates, stripThinkingSuffix(partial.Model))
 		}
 	}
-	for _, p := range cfg.Providers {
-		if provider != "" && strings.EqualFold(strings.TrimSpace(p), strings.TrimSpace(provider)) {
-			return true
-		}
-		for _, c := range candidates {
-			if strings.HasPrefix(strings.ToLower(c), strings.ToLower(strings.TrimSpace(p))+"/") {
+	for _, list := range [][]string{builtinMistralProviders, cfg.Providers} {
+		for _, p := range list {
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" {
+				continue
+			}
+			if provider != "" && strings.EqualFold(trimmed, strings.TrimSpace(provider)) {
 				return true
+			}
+			prefix := strings.ToLower(trimmed) + "/"
+			for _, c := range candidates {
+				if strings.HasPrefix(strings.ToLower(c), prefix) {
+					return true
+				}
 			}
 		}
 	}
@@ -207,9 +206,11 @@ func IsMistralTarget(model, requestedModel, provider string, body []byte, cfg Co
 		if c == "" {
 			continue
 		}
-		for _, pat := range cfg.Models {
-			if matchPattern(pat, c) {
-				return true
+		for _, list := range [][]string{builtinMistralModels, cfg.Models} {
+			for _, pat := range list {
+				if matchPattern(pat, c) {
+					return true
+				}
 			}
 		}
 	}
@@ -1131,25 +1132,38 @@ func transformMistralChatRequestDetailed(body []byte, envelopeModel string, cfg 
 		}
 	}
 
-	// Normalize any client-supplied prompt_cache_key:
-	//  - Under Vibe emulation, align to the resolved canonical 36-char Vibe session UUID so
-	//    prompt_cache_key, X-Affinity, and metadata.session_id stay strictly identical across
-	//    same-protocol and cross-protocol paths (even when a higher-priority session header exists).
-	//  - Without Vibe emulation, keep client keys verbatim up to 64 chars and hash overlong (>64) keys.
+	// Normalize or populate prompt_cache_key:
+	//  - Under Vibe emulation:
+	//      * Existing non-empty prompt_cache_key is aligned to the canonical 36-char Vibe session UUID
+	//        so prompt_cache_key, X-Affinity, and metadata.session_id stay strictly identical across
+	//        same-protocol and cross-protocol paths (even when a higher-priority session header exists).
+	//      * Missing/empty prompt_cache_key is populated automatically with sessionID unless explicitly
+	//        overridden via extra_body.prompt_cache_key.
+	//  - Without Vibe emulation:
+	//      * Never injects prompt_cache_key implicitly; keeps client keys verbatim up to 64 chars and
+	//        hashes overlong (>64) keys.
+	_, extraHasPCK := cfg.ExtraBody["prompt_cache_key"]
+	existingPCK := ""
 	if pckRaw, hasPCK := root["prompt_cache_key"]; hasPCK {
-		if existingPCK := jsonStringValuePreserveCase(pckRaw); existingPCK != "" {
-			targetPCK := ""
-			if cfg.EmulateVibeClient && sessionID != "" {
-				targetPCK = sessionID
-			} else {
-				targetPCK = normalizePromptCacheKeyValue(existingPCK, cfg.EmulateVibeClient)
+		existingPCK = jsonStringValuePreserveCase(pckRaw)
+	}
+	if existingPCK != "" {
+		targetPCK := ""
+		if cfg.EmulateVibeClient && sessionID != "" {
+			targetPCK = sessionID
+		} else {
+			targetPCK = normalizePromptCacheKeyValue(existingPCK, cfg.EmulateVibeClient)
+		}
+		if targetPCK != "" && targetPCK != existingPCK {
+			if enc, err := marshalNoEscape(targetPCK); err == nil {
+				root["prompt_cache_key"] = enc
+				changed = true
 			}
-			if targetPCK != "" && targetPCK != existingPCK {
-				if enc, err := marshalNoEscape(targetPCK); err == nil {
-					root["prompt_cache_key"] = enc
-					changed = true
-				}
-			}
+		}
+	} else if cfg.EmulateVibeClient && sessionID != "" && !extraHasPCK {
+		if enc, err := marshalNoEscape(sessionID); err == nil {
+			root["prompt_cache_key"] = enc
+			changed = true
 		}
 	}
 
@@ -2480,7 +2494,7 @@ func applyDefaultExtraBody(root map[string]json.RawMessage, extra map[string]any
 			continue
 		}
 		resolved, ok := resolveExtraBodyValue(defVal, sessionID)
-		if !ok {
+		if !ok || resolved == nil {
 			continue
 		}
 		if s, isStr := resolved.(string); isStr && strings.TrimSpace(s) == "" {

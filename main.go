@@ -24,7 +24,7 @@ const (
 	abiVersion             uint32 = 1
 	schemaVersion          uint32 = 7
 	pluginName                    = "cpa-mistral-compat"
-	pluginVersion                 = "0.3.2"
+	pluginVersion                 = "0.3.3"
 	defaultMaxRequestBytes        = 64 << 20  // 64 MiB default inbound request cap
 	hardMaxRequestBytes           = 256 << 20 // 256 MiB hard ceiling (safe for C.int & OOM guard)
 	maxHostResponseBytes          = 64 << 20  // 64 MiB cap on host callback responses (safe for C.int)
@@ -48,7 +48,7 @@ type lifecycleRequest struct {
 type configField struct {
 	Name        string   `json:"Name"`
 	Type        string   `json:"Type"`
-	Default     any      `json:"Default,omitempty"`
+	Default     any      `json:"Default"`
 	EnumValues  []string `json:"EnumValues,omitempty"`
 	Description string   `json:"Description,omitempty"`
 }
@@ -300,18 +300,29 @@ func parseExtraBodyField(raw any) (map[string]any, bool, error) {
 	return obj, true, nil
 }
 
+func appendUniqueStrings(dst []string, seen map[string]struct{}, raw string) []string {
+	for _, part := range strings.Split(raw, ",") {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			continue
+		}
+		key := strings.ToLower(s)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		dst = append(dst, s)
+	}
+	return dst
+}
+
 func parseStringListField(fieldName string, raw any) ([]string, error) {
+	seen := make(map[string]struct{})
 	switch v := raw.(type) {
 	case nil:
 		return nil, nil
 	case string:
-		var out []string
-		for _, part := range strings.Split(v, ",") {
-			if s := strings.TrimSpace(part); s != "" {
-				out = append(out, s)
-			}
-		}
-		return out, nil
+		return appendUniqueStrings(nil, seen, v), nil
 	case []any:
 		var out []string
 		for _, item := range v {
@@ -319,16 +330,28 @@ func parseStringListField(fieldName string, raw any) ([]string, error) {
 			if !ok {
 				return nil, fmt.Errorf("%s: every entry must be a string", fieldName)
 			}
-			for _, part := range strings.Split(s, ",") {
-				if trimmed := strings.TrimSpace(part); trimmed != "" {
-					out = append(out, trimmed)
-				}
-			}
+			out = appendUniqueStrings(out, seen, s)
 		}
 		return out, nil
 	default:
 		return nil, fmt.Errorf("%s: expected a list of strings or a comma-separated string", fieldName)
 	}
+}
+
+func validateVibeVersion(raw string) (string, error) {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return "", fmt.Errorf("vibe_version: must not contain control characters")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	for _, r := range trimmed {
+		if r < 0x21 || r >= 0x7f {
+			return "", fmt.Errorf("vibe_version: must contain only printable ASCII characters without whitespace")
+		}
+	}
+	return trimmed, nil
 }
 
 func applyPluginConfigStruct(cfg *Config, pc pluginConfigYAML) error {
@@ -339,8 +362,12 @@ func applyPluginConfigStruct(cfg *Config, pc pluginConfigYAML) error {
 		cfg.EmulateVibeClient = *pc.EmulateVibeClient
 	}
 	if pc.VibeVersion != nil {
-		if trimmed := strings.TrimSpace(*pc.VibeVersion); trimmed != "" {
-			cfg.VibeVersion = trimmed
+		ver, err := validateVibeVersion(*pc.VibeVersion)
+		if err != nil {
+			return err
+		}
+		if ver != "" {
+			cfg.VibeVersion = ver
 		}
 	}
 	models, err := parseStringListField("models", pc.Models)
@@ -348,14 +375,14 @@ func applyPluginConfigStruct(cfg *Config, pc pluginConfigYAML) error {
 		return err
 	}
 	if len(models) > 0 {
-		cfg.Models = append(cfg.Models, models...)
+		cfg.Models = models
 	}
 	providers, err := parseStringListField("providers", pc.Providers)
 	if err != nil {
 		return err
 	}
 	if len(providers) > 0 {
-		cfg.Providers = append(cfg.Providers, providers...)
+		cfg.Providers = providers
 	}
 	if pc.NormalizeToolCallIDs != nil {
 		cfg.NormalizeToolCallIDs = *pc.NormalizeToolCallIDs
@@ -436,43 +463,19 @@ func buildRegistration() ([]byte, error) {
 					Name:        "emulate_vibe_client",
 					Type:        "boolean",
 					Default:     defCfg.EmulateVibeClient,
-					Description: "开启官方 Vibe 客户端模拟：自动伪装官方 User-Agent，统一把会话 ID 和 X-Affinity 头转成标准 36 位 UUID（渠道配 x-affinity: $X-Affinity 即可无前缀透传），补齐完整 Vibe metadata（含动态 call_type 和 message_id），清理 Claude 等第三方泄露字段，有工具时默认补 parallel_tool_calls: true。关闭后仅做基础格式兼容。 | Emulate the official Mistral Vibe CLI: spoof official User-Agent, normalize session IDs and the X-Affinity header to clean 36-char UUIDs (pair with channel header x-affinity: $X-Affinity), populate full Vibe metadata (with dynamic call_type & message_id), strip leaked third-party metadata (e.g. Claude user_id), and default parallel_tool_calls: true when tools exist. Turn off for wire-format compatibility only.",
+					Description: "开启官方 Vibe 客户端模拟（开箱即用）：自动伪装官方 User-Agent、补全 Vibe metadata、自动对齐 36 位 UUID 会话缓存键（prompt_cache_key 与 X-Affinity 头），并在有工具时默认开启 parallel_tool_calls。关闭后仅做 Mistral 协议格式兼容。 | Emulate official Mistral Vibe CLI (out-of-the-box): spoof official User-Agent, populate Vibe metadata, align 36-char UUID prompt_cache_key & X-Affinity header, and default parallel_tool_calls: true when tools exist. Turn off for wire-format compatibility only.",
 				},
 				{
 					Name:        "vibe_version",
 					Type:        "string",
 					Default:     defCfg.VibeVersion,
-					Description: "模拟的官方 Vibe 版本号：同时用在 User-Agent 请求头和 metadata 版本字段里，保持指纹一致；留空默认 3.1.5。 | Official Mistral Vibe version to emulate (applied consistently to both User-Agent and request metadata). Defaults to 3.1.5.",
-				},
-				{
-					Name:        "extra_body",
-					Type:        "object",
-					Default:     defCfg.ExtraBody,
-					Description: "默认合并到 Mistral 请求体里的额外 JSON 字段：只补缺失项，不覆盖客户端已传的非空值；支持 ${sessionId} 自动替换成当前会话 ID（用于命中缓存和计入 Vibe 额度）。改成 {} 可关闭额外字段注入。 | Default extra JSON fields merged into Mistral requests without overwriting client values. Supports ${sessionId} for prompt caching and Vibe quota billing. Set to {} to disable.",
-				},
-				{
-					Name:        "normalize_tool_call_ids",
-					Type:        "boolean",
-					Default:     defCfg.NormalizeToolCallIDs,
-					Description: "自动修正工具调用 ID：Mistral 严格要求 tool_call_id 为 9 位字母数字，开启后会把不合规范的 ID 稳定转成 9 位格式，防止报错 422。建议保持开启。 | Normalize tool_call_id into Mistral's required 9-character alphanumeric format to avoid 422 errors. Keep enabled.",
-				},
-				{
-					Name:        "convert_thinking_history",
-					Type:        "boolean",
-					Default:     defCfg.ConvertThinkingHistory,
-					Description: "回传历史思考过程：把历史助手消息里的 reasoning_content 转成 Mistral 原生 thinking 块发回去，多轮推理更连贯。建议保持开启。 | Convert historical assistant reasoning_content into Mistral native thinking blocks for better multi-turn reasoning continuity. Keep enabled.",
+					Description: "模拟的官方 Vibe 版本号：同步用于 User-Agent 和 metadata 版本字段，留空默认 3.1.5。 | Official Mistral Vibe version to emulate (applied consistently to both User-Agent and request metadata). Defaults to 3.1.5.",
 				},
 				{
 					Name:        "providers",
 					Type:        "array",
-					Default:     defCfg.Providers,
-					Description: "额外按 Mistral 处理的渠道名称：名字含 mistral 或地址含 mistral.ai 的渠道会自动识别，只有你自己起了别的名字（如 my-ai）时才需要加到这里。 | Extra provider names treated as Mistral. Channels whose name contains \"mistral\" or base URL contains \"mistral.ai\" match automatically; only add custom names here.",
-				},
-				{
-					Name:        "models",
-					Type:        "array",
-					Default:     defCfg.Models,
-					Description: "备用模型名匹配规则：只有旧版 CPA 未传凭证信息时才会用到；正常按渠道自动隔离，不会误伤其他渠道同名模型，一般不用改。 | Fallback model patterns used only when an older CPA host omits credential info. Normal setups isolate strictly by credential, so you rarely need to edit this.",
+					Default:     []string{},
+					Description: "额外按 Mistral 处理的自定义渠道名：地址为 *.mistral.ai 或渠道名含 mistral / la-plateforme 会自动识别，仅自建反代改名渠道需要填写。 | Extra custom provider names treated as Mistral. Channels using *.mistral.ai or named *mistral* / la-plateforme match automatically; only add renamed proxy channels here.",
 				},
 			},
 		},
@@ -1310,10 +1313,12 @@ func isMistralProviderKey(provider, baseURL string, cfg Config) bool {
 	if isMistralBaseURL(baseURL) || strings.Contains(p, "mistral") {
 		return true
 	}
-	for _, cp := range cfg.Providers {
-		cpLow := strings.ToLower(strings.TrimSpace(cp))
-		if cpLow != "" && (p == cpLow || p == "openai-compatible-"+cpLow) {
-			return true
+	for _, list := range [][]string{builtinMistralProviders, cfg.Providers} {
+		for _, cp := range list {
+			cpLow := strings.ToLower(strings.TrimSpace(cp))
+			if cpLow != "" && (p == cpLow || p == "openai-compatible-"+cpLow) {
+				return true
+			}
 		}
 	}
 	return false

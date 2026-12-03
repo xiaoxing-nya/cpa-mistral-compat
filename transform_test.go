@@ -957,7 +957,8 @@ func TestTransformMistralChatRequest_DefaultExtraBodyMergeAndSessionFallback(t *
 		t.Fatalf("different conversations collided on prompt_cache_key: %q", k1)
 	}
 
-	// 2. With EmulateVibeClient=false, preserves custom metadata keys, merges extra_body, and prunes empty/null values (Mistral 422 hazard).
+	// 2a. With EmulateVibeClient=false and default (nil) ExtraBody: NEVER injects call_source or prompt_cache_key,
+	//     while still preserving custom metadata keys and pruning empty/null values (Mistral 422 hazard).
 	noEmuCfg := DefaultConfig()
 	noEmuCfg.EmulateVibeClient = false
 	withExisting := []byte(`{
@@ -968,7 +969,7 @@ func TestTransformMistralChatRequest_DefaultExtraBodyMergeAndSessionFallback(t *
 	}`)
 	outExisting, chgExisting := TransformMistralChatRequestWithContext(withExisting, "mistral-large-4", noEmuCfg, RequestContext{SessionID: "host-session-ignored"})
 	if !chgExisting {
-		t.Fatal("expected metadata merge + empty-value pruning to change body")
+		t.Fatal("expected empty/null metadata pruning to change body")
 	}
 	var mExisting map[string]any
 	_ = json.Unmarshal(outExisting, &mExisting)
@@ -976,8 +977,11 @@ func TestTransformMistralChatRequest_DefaultExtraBodyMergeAndSessionFallback(t *
 		t.Fatalf("explicit prompt_cache_key was overwritten: %v", mExisting["prompt_cache_key"])
 	}
 	metaExisting := mExisting["metadata"].(map[string]any)
-	if metaExisting["call_source"] != "vibe_code" || metaExisting["user_tag"] != "keep-me" {
-		t.Fatalf("unexpected merged metadata: %#v", metaExisting)
+	if _, hasCallSource := metaExisting["call_source"]; hasCallSource {
+		t.Fatalf("did not expect call_source injected when EmulateVibeClient=false and ExtraBody is empty: %#v", metaExisting)
+	}
+	if metaExisting["user_tag"] != "keep-me" {
+		t.Fatalf("custom metadata key was lost: %#v", metaExisting)
 	}
 	if _, hasEmpty := metaExisting["empty_str"]; hasEmpty {
 		t.Fatalf("empty string metadata value was not pruned: %#v", metaExisting)
@@ -986,8 +990,28 @@ func TestTransformMistralChatRequest_DefaultExtraBodyMergeAndSessionFallback(t *
 		t.Fatalf("null metadata value was not pruned: %#v", metaExisting)
 	}
 
+	// 2b. With EmulateVibeClient=false and explicit ExtraBody: merges extra_body without overwriting existing keys.
+	noEmuExtraCfg := noEmuCfg
+	noEmuExtraCfg.ExtraBody = map[string]any{
+		"metadata":         map[string]any{"call_source": "custom_tag"},
+		"prompt_cache_key": "${sessionId}",
+	}
+	outExtra, chgExtra := TransformMistralChatRequestWithContext(withExisting, "mistral-large-4", noEmuExtraCfg, RequestContext{SessionID: "host-session-ignored"})
+	if !chgExtra {
+		t.Fatal("expected explicit extra_body merge + empty-value pruning to change body")
+	}
+	var mExtra map[string]any
+	_ = json.Unmarshal(outExtra, &mExtra)
+	if mExtra["prompt_cache_key"] != "client-key-99" {
+		t.Fatalf("explicit prompt_cache_key was overwritten by extra_body: %v", mExtra["prompt_cache_key"])
+	}
+	metaExtra := mExtra["metadata"].(map[string]any)
+	if metaExtra["call_source"] != "custom_tag" || metaExtra["user_tag"] != "keep-me" {
+		t.Fatalf("unexpected merged metadata with explicit extra_body: %#v", metaExtra)
+	}
+
 	// 3. Idempotent when request already satisfies defaults.
-	outAgain, chgAgain := TransformMistralChatRequestWithContext(outExisting, "mistral-large-4", noEmuCfg, RequestContext{SessionID: "host-session-ignored"})
+	outAgain, chgAgain := TransformMistralChatRequestWithContext(outExtra, "mistral-large-4", noEmuExtraCfg, RequestContext{SessionID: "host-session-ignored"})
 	if chgAgain {
 		t.Fatalf("expected second pass to be idempotent, got changed=%v out=%s", chgAgain, outAgain)
 	}

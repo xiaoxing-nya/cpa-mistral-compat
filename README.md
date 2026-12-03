@@ -1,6 +1,37 @@
-# cpa-mistral-compat (v0.3.2)
+# cpa-mistral-compat (v0.3.3)
 
-CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容插件。
+CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容与官方 Vibe 客户端模拟插件，面向**零配置开箱即用**设计。
+
+## 快速上手（开箱即用）
+1. 将对应架构的 `.so` 放到 CPA 插件目录并重载：
+   - ARM64：`<CPA>/plugins/linux/arm64/cpa-mistral-compat.so`
+   - AMD64：`<CPA>/plugins/linux/amd64/cpa-mistral-compat.so`
+2. **无需填写任何插件配置**：凡是 `base-url` 指向 `*.mistral.ai` 或渠道名包含 `mistral` / `la-plateforme` 的渠道都会自动识别并启用全部兼容与 Vibe 模拟能力；非 Mistral 渠道按凭证严格隔离，零改动放行。
+3. **可选（推荐）**：在 CPA Mistral 渠道中加一行 `headers`，把插件生成的无前缀 36 位根会话 UUID 透传给上游以提升缓存命中与亲和一致性：
+   ```yaml
+   openai-compatibility:
+     - name: mistral
+       base-url: https://api.mistral.ai/v1
+       headers:
+         x-affinity: "$X-Affinity"
+   ```
+
+## 配置说明
+
+### 面板配置（仅 3 项，默认即最佳）
+| 配置项 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `emulate_vibe_client` | `boolean` | `true` | 总开关。开启时自动伪装官方 Vibe `User-Agent`、补齐完整 Vibe `metadata`（含 `call_source: "vibe_code"` 与动态 `call_type`/`message_id`）、自动对齐 36 位 UUID `prompt_cache_key` 与 `X-Affinity` 头，并在存在工具时默认 `parallel_tool_calls: true`。关闭后彻底退回纯 Mistral 协议格式兼容，不注入任何 Vibe 字段。 |
+| `vibe_version` | `string` | `"3.1.5"` | 模拟的官方 Vibe 版本号，同步应用于 `User-Agent` 和 `metadata` 版本字段（留空回退默认；禁止包含空白或控制字符）。 |
+| `providers` | `array` | `[]` | 额外按 Mistral 处理的自定义渠道名。仅当使用非 `*.mistral.ai` 自建反代域名且渠道名不含 `mistral` / `la-plateforme` 时需要填写。 |
+
+### 高级 YAML 配置（面板隐藏，保持向后兼容）
+普通用户无需配置；如有特殊需求可在 CPA `plugins.configs.cpa-mistral-compat` YAML 中覆盖：
+- `extra_body`（`object`，默认为空）：按需合并到 Mistral 请求体的额外 JSON 字段（只补缺失项，支持 `${sessionId}` 展开；在 `emulate_vibe_client: true` 下配置 `extra_body.metadata` 或 `extra_body.prompt_cache_key` 可覆盖内置默认值，设 `prompt_cache_key: ""` 可单独禁用自动缓存键注入）。
+- `normalize_tool_call_ids`（`boolean`，默认 `true`）：将 `tool_call_id` 稳定哈希为 9 位 `[A-Za-z0-9]` 防 422。
+- `convert_thinking_history`（`boolean`，默认 `true`）：将历史 `assistant` 思考内容转为 Mistral 原生 `thinking` 块回传（非推理模型自动剥离）。
+- `models`（`array`，默认内置 11 条 Mistral 模型通配符兜底）：仅旧版 CPA 未传凭证信息时生效，YAML 可追加自定义模型通配符。
+- `enabled`（`boolean`，默认 `true`）、`max_request_bytes`（`int`，默认 64 MiB，上限 256 MiB）。
 
 ## 职责范围
 1. **响应侧 Thinking 数组拆解与非标准字段清洗（`response.normalize_before`，流式 SSE + 非流式 JSON）**：
@@ -21,15 +52,15 @@ CLIProxyAPI (CPA) 专用 Mistral **协议格式（Wire-Format）**双向兼容�
    - 通过 `host.auth.list` + `host.auth.models`（并发单飞互斥刷新）识别 Mistral 凭证的 `id` / `auth_index`，并在 `request.intercept_after` 校验宿主传入的 `selected_auth_id` / `selected_auth_index`（`before` 阶段保持 `omit_body_before: true` 零拷贝）。非 Mistral 凭证（如 `cline-pass` 等）的请求哪怕模型名或别名完全相同也会零改动直接放行。
 5. **不支持的推理档位自动使用上游默认值**：
    - 对已知受限模型，仅删除其不支持的 `reasoning_effort`（包含不应直接发往 Mistral 的 `auto`）与非推理模型的 `prompt_mode`，让上游按模型默认档位推理；当请求同时携带 `reasoning_effort` 与 `prompt_mode` 时按 Mistral 协议互斥规则移除 `prompt_mode`（未知模型仅传 `reasoning_effort` 或仅传 `prompt_mode` 时原样保留，绝不映射成其他档位）。
-6. **官方 Mistral Vibe 客户端行为模拟（`emulate_vibe_client` / `vibe_version`）与默认额外请求体（`extra_body`）**：
+6. **官方 Mistral Vibe 客户端行为模拟（`emulate_vibe_client` / `vibe_version`）**：
    - **官方 `User-Agent` 伪装**：在 `request.intercept_after` 命中 Mistral 凭证（含同协议与跨协议）时，自动将出站 `User-Agent` 设为 `mistral-client-python/Mistral-Vibe/<vibe_version>`（默认 `3.1.5`；真实官方 Vibe 客户端 UA 原样保留，CPA 渠道 `headers.User-Agent` 仍可覆写）；
    - **完整官方 `metadata` 画像与泄露清洗**：自动补全 `call_source: "vibe_code"`、`host_kind: "local"`、`agent_entrypoint: "cli"`、`client_name: "vibe_rs"`、`agent_version`/`client_version`/`version`、`os`/`arch`/`os_version`、`session_id`、`parent_session_id`（分叉会话时）；按对话末尾角色动态判定 `call_type`（用户提问首轮 `main_call`，工具续轮 `secondary_call`）并按当前用户轮次生成稳定 `message_id` UUID；自动清理非 Vibe 泄露字段（如 Claude Code 的 `metadata.user_id`）以及会触发 422 的空值/`null`；
    - **工具调用默认行为**：存在非空 `tools` 且未显式指定 `parallel_tool_calls` 时，自动按官方 Vibe 习惯补上 `parallel_tool_calls: true`；
-   - **默认额外请求体（`extra_body`）与 `${sessionId}` 展开**：默认合并 `{"metadata":{"call_source":"vibe_code"},"prompt_cache_key":"${sessionId}"}`（设 `extra_body: {}` 可关闭）；`${sessionId}` 按与 CPA 宿主一致的优先级（`X-Claude-Code-Session-Id` → Claude `metadata.user_id` → 通用会话头含 `X-Session-Affinity`/`X-Client-Request-Id` 等 → 请求体 `session_id`/`sessionId`/`metadata.session_id`/`prompt_cache_key`/`conversation` → CPA 宿主元数据 → 会话内容根 UUID）自动解析；开启 `emulate_vibe_client` 时同协议与跨协议（含 Responses 源报文）中非 UUID 或超长的 `prompt_cache_key` 会一并规范化为 36 位 Vibe UUID（与 `X-Affinity`、`metadata.session_id` 严格一致，即使渠道同时开启 `support-prompt-cache-key` 也不冲突），关闭模拟时保留客户端短 key 并对 >64 字符超长 key 哈希截断；
-   - 插件在 `request.intercept_after` 同步写入无前缀的 36 位根会话 UUID 到 `X-Affinity` 头（分叉会话优先取 `parent_session_id`），在 CPA 渠道配置 `headers: { x-affinity: "$X-Affinity" }` 即可干净透传（避免 `$CPA-SESSION-ID` 泄露 `claude:` / `lcp:v1:` 等内部前缀）；非 Mistral 渠道在 `intercept_after` 跳过 Base64 请求体解码，大上下文消息走单条零分配快路径；插件设置面板全部配置项均提供中英双语通俗说明。
+   - **统一会话 ID、`prompt_cache_key` 与 `X-Affinity`**：按与 CPA 宿主一致的优先级（`X-Claude-Code-Session-Id` → Claude `metadata.user_id` → 通用会话头含 `X-Session-Affinity`/`X-Client-Request-Id` 等 → 请求体 `session_id`/`sessionId`/`metadata.session_id`/`prompt_cache_key`/`conversation` → CPA 宿主元数据 → 会话内容根 UUID）自动解析会话 ID；开启 `emulate_vibe_client` 时自动补齐并将同协议与跨协议（含 Responses 源报文）中的 `prompt_cache_key` 统一为 36 位 Vibe UUID（与 `X-Affinity`、`metadata.session_id` 严格一致，即使渠道同时开启 `support-prompt-cache-key` 也不冲突），关闭模拟时不注入任何 Vibe 字段，仅在客户端自传超长（>64 字符）`prompt_cache_key` 时哈希截断防 422；
+   - 非 Mistral 渠道在 `intercept_after` 跳过 Base64 请求体解码，大上下文消息走单条零分配快路径；面板全部配置项提供中英双语通俗说明。
 7. **C ABI 安全与无锁配置热重载**：
    - 所有 C 导出入口均有 `defer recover()` 捕获 panic，限制请求体上限并使用原子读写的宿主回调表与带 `NULL` 检查的 `cpa_copy_out`；
-   - 配置通过 `atomic.Pointer` 无锁读取，非法 YAML 在 `plugin.reconfigure` 时返回 `invalid_config` 并保留原配置，空配置重置为默认值。
+   - 配置通过 `atomic.Pointer` 无锁读取，非法 YAML 或非法字段值在 `plugin.reconfigure` 时返回 `invalid_config` 并保留原配置，空配置重置为默认值。
 
 ## 推理档位支持矩阵（已知受限模型）
 | 模型族 | 保留的档位 | 其他值（含 `auto`） |

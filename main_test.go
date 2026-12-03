@@ -720,7 +720,8 @@ func TestPluginReconfigure_ExtraBodyCustomDisableAndInvalid(t *testing.T) {
 	resetPluginStateForTest()
 	t.Cleanup(resetPluginStateForTest)
 
-	// 1. Verify default registration advertises extra_body object field.
+	// 1. Advanced extra_body is intentionally hidden from panel ConfigFields for out-of-the-box simplicity,
+	//    while remaining fully supported via YAML reconfiguration.
 	regEnv := callPluginMethodForTest(t, "plugin.register", nil)
 	var reg map[string]any
 	if err := json.Unmarshal(regEnv.Result, &reg); err != nil {
@@ -728,19 +729,14 @@ func TestPluginReconfigure_ExtraBodyCustomDisableAndInvalid(t *testing.T) {
 	}
 	meta, _ := reg["metadata"].(map[string]any)
 	fields, _ := meta["ConfigFields"].([]any)
-	found := false
 	for _, f := range fields {
 		fm, _ := f.(map[string]any)
-		if fm["Name"] == "extra_body" && fm["Type"] == "object" {
-			found = true
-			break
+		if fm["Name"] == "extra_body" {
+			t.Fatalf("did not expect advanced extra_body exposed in simplified panel ConfigFields: %s", regEnv.Result)
 		}
 	}
-	if !found {
-		t.Fatalf("expected extra_body ConfigField of type object in registration: %s", regEnv.Result)
-	}
 
-	// 2. Custom extra_body replaces default.
+	// 2. Custom extra_body in YAML remains supported (including ${sessionId} expansion and overrides).
 	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
 		"config_yaml": []byte("extra_body:\n  metadata:\n    call_source: vibe_code\n    session_id: \"${sessionId}\"\n  prompt_cache_key: \"${sessionId}\"\n"),
 	})
@@ -761,14 +757,23 @@ func TestPluginReconfigure_ExtraBodyCustomDisableAndInvalid(t *testing.T) {
 		t.Fatalf("unexpected custom extra_body output (want %q): %s", wantCustom42, out)
 	}
 
-	// 3. Explicit empty extra_body + emulate_vibe_client: false disables all extra injections.
+	// 3. Disabling emulate_vibe_client alone (without touching extra_body) disables all Vibe/extra injections.
 	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
-		"config_yaml": []byte("emulate_vibe_client: false\nextra_body: {}\n"),
+		"config_yaml": []byte("emulate_vibe_client: false\n"),
 	})
 	rawClean := []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hi"}]}`)
 	outDisabled, chgDisabled := TransformMistralChatRequestWithContext(rawClean, "mistral-large-4", getConfig(), RequestContext{SessionID: "sess-1"})
 	if chgDisabled {
-		t.Fatalf("expected emulate_vibe_client=false + extra_body={} to disable all injections, got: %s", outDisabled)
+		t.Fatalf("expected emulate_vibe_client=false alone to disable all injections, got: %s", outDisabled)
+	}
+
+	// 3b. Legacy explicit extra_body: {} + emulate_vibe_client: false remains compatible.
+	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
+		"config_yaml": []byte("emulate_vibe_client: false\nextra_body: {}\n"),
+	})
+	outLegacy, chgLegacy := TransformMistralChatRequestWithContext(rawClean, "mistral-large-4", getConfig(), RequestContext{SessionID: "sess-1"})
+	if chgLegacy {
+		t.Fatalf("expected legacy emulate_vibe_client=false + extra_body={} to disable all injections, got: %s", outLegacy)
 	}
 
 	// 4. Invalid extra_body type returns error and preserves previous config.
@@ -804,12 +809,12 @@ func TestRequestInterceptAfter_VibeUserAgentEmulationAndBilingualConfigFields(t 
 	if err := json.Unmarshal(regEnv.Result, &reg); err != nil {
 		t.Fatal(err)
 	}
-	if reg.Metadata.Version != "0.3.2" {
-		t.Fatalf("version = %q, want 0.3.0", reg.Metadata.Version)
+	if reg.Metadata.Version != "0.3.3" {
+		t.Fatalf("version = %q, want 0.3.3", reg.Metadata.Version)
 	}
-	seenFields := map[string]bool{}
+	seenFields := map[string]configField{}
 	for _, f := range reg.Metadata.ConfigFields {
-		seenFields[f.Name] = true
+		seenFields[f.Name] = f
 		hasCJK := false
 		for _, r := range f.Description {
 			if r >= 0x4e00 && r <= 0x9fff {
@@ -821,9 +826,18 @@ func TestRequestInterceptAfter_VibeUserAgentEmulationAndBilingualConfigFields(t 
 			t.Fatalf("ConfigField %q missing bilingual '中文 | English' description: %q", f.Name, f.Description)
 		}
 	}
-	for _, reqField := range []string{"emulate_vibe_client", "vibe_version", "extra_body", "normalize_tool_call_ids", "convert_thinking_history", "providers", "models"} {
-		if !seenFields[reqField] {
+	wantFields := []string{"emulate_vibe_client", "vibe_version", "providers"}
+	if len(reg.Metadata.ConfigFields) != len(wantFields) {
+		t.Fatalf("ConfigFields count = %d, want %d (%v)", len(reg.Metadata.ConfigFields), len(wantFields), wantFields)
+	}
+	for _, reqField := range wantFields {
+		if _, ok := seenFields[reqField]; !ok {
 			t.Fatalf("missing ConfigField %q in registration", reqField)
+		}
+	}
+	for _, hiddenField := range []string{"extra_body", "normalize_tool_call_ids", "convert_thinking_history", "models"} {
+		if _, ok := seenFields[hiddenField]; ok {
+			t.Fatalf("advanced/internal field %q should not be exposed in panel ConfigFields", hiddenField)
 		}
 	}
 
@@ -1773,15 +1787,26 @@ func TestAudit3_SingleEntryConsumeParallelRefreshAndGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var envReg envelope
+	_ = json.Unmarshal(regBytes, &envReg)
 	var reg registrationResponse
-	_ = json.Unmarshal(regBytes, &reg)
+	_ = json.Unmarshal(envReg.Result, &reg)
 	defCfg := DefaultConfig()
 	for _, f := range reg.Metadata.ConfigFields {
-		if f.Name == "normalize_tool_call_ids" && f.Default != defCfg.NormalizeToolCallIDs {
-			t.Fatalf("normalize_tool_call_ids default mismatch: %v", f.Default)
-		}
-		if f.Name == "convert_thinking_history" && f.Default != defCfg.ConvertThinkingHistory {
-			t.Fatalf("convert_thinking_history default mismatch: %v", f.Default)
+		switch f.Name {
+		case "emulate_vibe_client":
+			if f.Default != defCfg.EmulateVibeClient {
+				t.Fatalf("emulate_vibe_client default mismatch: %v", f.Default)
+			}
+		case "vibe_version":
+			if f.Default != defCfg.VibeVersion {
+				t.Fatalf("vibe_version default mismatch: %v", f.Default)
+			}
+		case "providers":
+			arr, ok := f.Default.([]any)
+			if !ok || len(arr) != 0 {
+				t.Fatalf("providers default = %#v, want empty array []", f.Default)
+			}
 		}
 	}
 }
@@ -2001,5 +2026,132 @@ func TestAudit5_PromptCacheKeySyncResponsesAndHostSessionPriority(t *testing.T) 
 	_ = json.Unmarshal(iaResp5.Body, &src5)
 	if src5["prompt_cache_key"] != wantAff || len(iaResp5.Headers["X-Affinity"]) == 0 || iaResp5.Headers["X-Affinity"][0] != wantAff {
 		t.Fatalf("Responses source prompt_cache_key did not sync with higher-priority header: src=%v x-aff=%v want=%q", src5["prompt_cache_key"], iaResp5.Headers["X-Affinity"], wantAff)
+	}
+}
+
+func TestOutOfBoxConfigSimplification(t *testing.T) {
+	resetPluginStateForTest()
+	t.Cleanup(resetPluginStateForTest)
+
+	// 1. Out-of-the-box DefaultConfig: empty Providers/Models/ExtraBody, yet built-in recognition works.
+	defCfg := DefaultConfig()
+	if len(defCfg.Providers) != 0 || len(defCfg.Models) != 0 || len(defCfg.ExtraBody) != 0 {
+		t.Fatalf("expected clean out-of-box DefaultConfig without redundant defaults, got %+v", defCfg)
+	}
+	if !isMistralProviderKey("la-plateforme", "", defCfg) || !isMistralProviderKey("openai-compatible-la-plateforme", "", defCfg) {
+		t.Fatal("expected built-in la-plateforme provider recognized with zero config")
+	}
+	if !IsMistralTarget("mistral-large-4", "", "", nil, defCfg) || !IsMistralTarget("la-plateforme/custom-model", "", "", nil, defCfg) {
+		t.Fatal("expected built-in fallback models/providers recognized with zero config")
+	}
+
+	// 2. Out-of-the-box Vibe emulation (without extra_body) auto-populates prompt_cache_key & full metadata.
+	raw := []byte(`{"model":"mistral-large-4","messages":[{"role":"user","content":"hello"}]}`)
+	outDefault, chgDefault := TransformMistralChatRequestWithContext(raw, "mistral-large-4", defCfg, RequestContext{SessionID: "sess-oob-1"})
+	if !chgDefault {
+		t.Fatal("expected default Vibe emulation to populate metadata and prompt_cache_key")
+	}
+	var gotDefault map[string]any
+	_ = json.Unmarshal(outDefault, &gotDefault)
+	wantUUID := NormalizeToVibeUUID("sess-oob-1")
+	if gotDefault["prompt_cache_key"] != wantUUID {
+		t.Fatalf("default prompt_cache_key = %v, want %q", gotDefault["prompt_cache_key"], wantUUID)
+	}
+	metaDefault, _ := gotDefault["metadata"].(map[string]any)
+	if metaDefault["call_source"] != "vibe_code" || metaDefault["session_id"] != wantUUID {
+		t.Fatalf("unexpected default Vibe metadata: %#v", metaDefault)
+	}
+
+	// 3. Turning off emulate_vibe_client alone suppresses UA spoofing, X-Affinity, metadata, and prompt_cache_key.
+	credMu.Lock()
+	mistralCredIDs["openai-compatibility:mistral:oob"] = true
+	knownCredIDs["openai-compatibility:mistral:oob"] = true
+	credMu.Unlock()
+	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
+		"config_yaml": []byte("emulate_vibe_client: false\n"),
+	})
+	noEmuEnv := callPluginMethodForTest(t, "request.intercept_after", map[string]any{
+		"SourceFormat":   "openai",
+		"ToFormat":       "openai",
+		"Model":          "mistral-large-4",
+		"RequestedModel": "mistral-large-4",
+		"Headers":        map[string][]string{"User-Agent": {"custom-agent/1.0"}},
+		"Body":           raw,
+		"Metadata":       map[string]any{"selected_auth_id": "openai-compatibility:mistral:oob", "canonical_session_id": "codex:11111111-2222-3333-4444-555555555555"},
+	})
+	var noEmuResp requestInterceptResp
+	_ = json.Unmarshal(noEmuEnv.Result, &noEmuResp)
+	if len(noEmuResp.Headers) != 0 || len(noEmuResp.Body) != 0 {
+		t.Fatalf("expected emulate_vibe_client=false on clean OpenAI body to pass through untouched, got %+v", noEmuResp)
+	}
+
+	// 4. Advanced YAML extra_body overrides under emulate_vibe_client=true (custom key or "" to disable auto prompt_cache_key).
+	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
+		"config_yaml": []byte("extra_body:\n  prompt_cache_key: \"custom-fixed-key\"\n  metadata:\n    call_source: custom_source\n"),
+	})
+	outOverride, _ := TransformMistralChatRequestWithContext(raw, "mistral-large-4", getConfig(), RequestContext{SessionID: "sess-oob-2"})
+	var gotOverride map[string]any
+	_ = json.Unmarshal(outOverride, &gotOverride)
+	if gotOverride["prompt_cache_key"] != "custom-fixed-key" {
+		t.Fatalf("expected extra_body.prompt_cache_key override, got %v", gotOverride["prompt_cache_key"])
+	}
+	if metaOvr, _ := gotOverride["metadata"].(map[string]any); metaOvr["call_source"] != "custom_source" {
+		t.Fatalf("expected extra_body.metadata.call_source override, got %#v", metaOvr)
+	}
+
+	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
+		"config_yaml": []byte("extra_body:\n  prompt_cache_key: \"\"\n"),
+	})
+	outNoPCK, _ := TransformMistralChatRequestWithContext(raw, "mistral-large-4", getConfig(), RequestContext{SessionID: "sess-oob-3"})
+	var gotNoPCK map[string]any
+	_ = json.Unmarshal(outNoPCK, &gotNoPCK)
+	if _, hasPCK := gotNoPCK["prompt_cache_key"]; hasPCK {
+		t.Fatalf("expected empty extra_body.prompt_cache_key to opt out of auto prompt_cache_key, got %s", outNoPCK)
+	}
+
+	// 5. providers/models deduplication & legacy hidden YAML fields remain backward-compatible.
+	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
+		"config_yaml": []byte("providers: [\"my-proxy\", \"MY-PROXY, alt-proxy\"]\nmodels: \"foo*, FOO*, bar*\"\nnormalize_tool_call_ids: false\nconvert_thinking_history: false\nextra_body: {}\n"),
+	})
+	cfg := getConfig()
+	if len(cfg.Providers) != 2 || cfg.Providers[0] != "my-proxy" || cfg.Providers[1] != "alt-proxy" {
+		t.Fatalf("expected deduplicated providers [my-proxy alt-proxy], got %#v", cfg.Providers)
+	}
+	if len(cfg.Models) != 2 || cfg.Models[0] != "foo*" || cfg.Models[1] != "bar*" {
+		t.Fatalf("expected deduplicated models [foo* bar*], got %#v", cfg.Models)
+	}
+	if cfg.NormalizeToolCallIDs || cfg.ConvertThinkingHistory {
+		t.Fatalf("expected hidden legacy YAML flags honored, got %+v", cfg)
+	}
+
+	// 6. vibe_version validation rejects control characters/whitespace and preserves previous config; empty falls back to default.
+	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
+		"config_yaml": []byte("vibe_version: \"3.4.0\"\n"),
+	})
+	for _, badVer := range []string{
+		"vibe_version: \"3.4.0\\r\\nX-Injected: 1\"\n",
+		"vibe_version: \"3.4.0\\n\"\n",
+		"vibe_version: \"3.4.0 bad\"\n",
+		"vibe_version: \"3.4.0中文\"\n",
+	} {
+		badReq, _ := json.Marshal(map[string]any{"config_yaml": []byte(badVer)})
+		rawResp, err := handleMethod("plugin.reconfigure", badReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var env envelope
+		_ = json.Unmarshal(rawResp, &env)
+		if env.OK || env.Error == nil || env.Error.Code != "invalid_config" {
+			t.Fatalf("expected invalid_config for %q, got %s", badVer, rawResp)
+		}
+		if got := getConfig().VibeVersion; got != "3.4.0" {
+			t.Fatalf("expected previous vibe_version 3.4.0 preserved, got %q", got)
+		}
+	}
+	callPluginMethodForTest(t, "plugin.reconfigure", map[string]any{
+		"config_yaml": []byte("vibe_version: \"   \"\n"),
+	})
+	if got := EffectiveVibeVersion(getConfig()); got != defaultVibeVersion {
+		t.Fatalf("expected blank vibe_version to fall back to %q, got %q", defaultVibeVersion, got)
 	}
 }
